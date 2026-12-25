@@ -143,7 +143,7 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('runs from', answer['answer'])
         _, threshold = await self.api(root + '/ask', {'question': 'Who scored more than 20?'})
         self.assertEqual(threshold['rows'], [])
-        self.assertIn('No matching records', threshold['answer'])
+        self.assertIn('No batter has scored more than 20 runs', threshold['answer'])
         _, refusal = await self.api(root + '/ask', {'question': 'What is the weather in Mumbai tomorrow?'})
         self.assertIn('don’t have enough information', refusal['answer'])
 

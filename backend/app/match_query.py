@@ -174,8 +174,11 @@ def fallback_sql(question: str, score: dict) -> str | None:
     return None
 
 
-def render_result(result: dict) -> str:
+def render_result(result: dict, question: str) -> str:
     if not result['rows']:
+        threshold = re.search(r'\b(more than|greater than|over|above|at least|at most|less than|under|below)\s*(\d{1,3})\b', question, re.I)
+        if threshold and not re.search(r'\b(?:wickets?|sixes|fours|balls)\b', question, re.I):
+            return f'No batter has scored {threshold[1].lower()} {threshold[2]} runs in the current demo match so far.'
         return 'No matching records in the current demo match so far.'
     columns = result['columns']
     rows = [dict(zip(columns, row)) for row in result['rows']]
@@ -183,9 +186,11 @@ def render_result(result: dict) -> str:
         return '\n'.join(f"{row['player']} has {row['runs']} runs from {row['balls']} {'ball' if row['balls'] == 1 else 'balls'}." for row in rows)
     if all('player' in row and 'runs' in row for row in rows) and 'wickets' not in columns:
         return '\n'.join(f"{row['player']}: {row['runs']} runs" for row in rows)
-    if len(rows) == 1:
-        return ' · '.join(f"{key.replace('_', ' ').capitalize()}: {value if value is not None else 'Not available'}" for key, value in rows[0].items())
-    return f"Found {len(rows)} matching records in the current demo match."
+    lines = [' · '.join(f"{key.replace('_', ' ').capitalize()}: {value if value is not None else 'Not available'}"
+                        for key, value in row.items()) for row in rows[:10]]
+    if len(rows) > 10:
+        lines.append('See the result table for additional records.')
+    return '\n'.join(lines)
 
 
 async def answer_question(ai: Gemini, question: str, score: dict, balls: list[dict]) -> dict:
@@ -210,13 +215,13 @@ async def answer_question(ai: Gemini, question: str, score: dict, balls: list[di
         if isinstance(sql, str):
             try:
                 result = execute_match_sql(db, sql)
-                return {'answer': render_result(result), 'source': 'gemini', **result}
+                return {'answer': render_result(result, question), 'source': 'gemini', **result}
             except (ValueError, sqlite3.Error, SqlglotError):
                 pass
         sql = fallback_sql(question, score)
         if sql:
             result = execute_match_sql(db, sql)
-            return {'answer': render_result(result), 'source': 'match_data', **result}
+            return {'answer': render_result(result, question), 'source': 'match_data', **result}
         return {'answer': UNKNOWN}
     except (ValueError, sqlite3.Error, SqlglotError):
         return {'answer': UNKNOWN}
