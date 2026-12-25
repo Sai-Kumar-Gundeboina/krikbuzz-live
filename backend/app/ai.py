@@ -70,10 +70,12 @@ class Gemini:
 
     async def comment_batch(self, balls: list[dict]) -> dict[int, str]:
         fields = ('seq', 'batter', 'bowler', 'runs', 'batter_runs', 'extras', 'extra_type', 'wicket', 'outcome')
-        facts = [{key: ball[key] for key in fields} for ball in balls]
+        labels = {'0': 'Dot ball', '1': 'Single', '2': 'Two runs', '3': 'Three runs', '4': 'Four',
+                  '6': 'Six', 'W': 'Wicket', 'WD': 'Wide', 'NB': 'No-ball'}
+        facts = [dict({key: ball[key] for key in fields}, required_prefix=labels[ball['outcome']]) for ball in balls]
         prompt = ('Write one short excited cricket commentary line for EACH delivery. Use ONLY the corresponding delivery facts. '
                   'Do not infer shot type, direction, crowd reaction, milestones, dismissal method, match context or other statistics. '
-                  'Mention the actual batter or bowler and the actual delivery outcome; avoid digits in commentary. '
+                  'Start each text with its required_prefix exactly, then mention the actual batter or bowler. Avoid digits in commentary. '
                   'Return a JSON array with one object per delivery: [{"seq":123,"text":"..."}]. Each text under 140 characters. '
                   'Deliveries: ' + json.dumps(facts))
         result = await self.complete(prompt)
