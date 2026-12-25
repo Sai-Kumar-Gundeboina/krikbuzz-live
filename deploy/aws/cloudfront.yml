@@ -1,0 +1,43 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: HTTPS and WebSocket endpoint for the Krikbuzz Live EC2 API
+Parameters:
+  OriginDomain:
+    Type: String
+    Description: EC2 public DNS hostname without a protocol or port
+  OriginPort:
+    Type: Number
+    Default: 8000
+
+Resources:
+  ApiDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: Krikbuzz Live API and WebSockets
+        IPV6Enabled: true
+        HttpVersion: http2
+        PriceClass: PriceClass_200
+        Origins:
+          - Id: ec2-api
+            DomainName: !Ref OriginDomain
+            CustomOriginConfig:
+              HTTPPort: !Ref OriginPort
+              OriginProtocolPolicy: http-only
+        DefaultCacheBehavior:
+          TargetOriginId: ec2-api
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachedMethods: [GET, HEAD]
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          OriginRequestPolicyId: 216adef6-5c7f-47e4-b989-5492eafa07d3
+          Compress: false
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+
+Outputs:
+  BackendUrl:
+    Value: !Sub 'https://${ApiDistribution.DomainName}'
+  DistributionId:
+    Value: !Ref ApiDistribution
+

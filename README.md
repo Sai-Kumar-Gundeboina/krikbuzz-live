@@ -95,7 +95,7 @@ The tests use disposable databases and a local Uvicorn server. They cover extras
 
 ## Deployment
 
-The React frontend can be hosted by Vercel or AWS Amplify. Set the root directory to `frontend` for Vercel (Vite build preset) or use the included `amplify.yml` at the repository root for Amplify Hosting. For split hosting, set the build environment variable `VITE_API_URL` to the public HTTPS address of the FastAPI server and add the frontend's origin to `FRONTEND_ORIGINS` on the backend.
+The selected hackathon deployment is Amplify Hosting plus EC2 in the Hyderabad region, with CloudFront providing the secure public API and WebSocket endpoint. See [the AWS deployment guide](deploy/aws/README.md) for the CloudFormation templates, backend-only Docker build and Amplify packaging command. For split hosting, set the build environment variable `VITE_API_URL` to the public HTTPS address of the FastAPI server and add the frontend's origin to `FRONTEND_ORIGINS` on the backend.
 
 The Python/SQLite service needs an always-on process and persistent disk or volume. Deploy the supplied Docker image to an AWS EC2 instance or another long-running container host, with HTTPS and WebSocket upgrades forwarded to port 8000. A single container can also serve the frontend, eliminating the need for split hosting. Run one Uvicorn worker until shared storage and a cross-instance event bus are introduced.
 
