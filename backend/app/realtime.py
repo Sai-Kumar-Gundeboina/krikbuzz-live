@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from dataclasses import dataclass, field
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -9,6 +10,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 class Subscriber:
     queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=512))
     overflow: bool = False
+    last_active: float = field(default_factory=time.monotonic)
 
 
 class Hub:
@@ -40,6 +42,10 @@ class Hub:
     def online(self, match_id: str) -> int:
         return len(self.rooms.get(match_id, ()))
 
+    def active(self, match_id: str) -> int:
+        now = time.monotonic()
+        return sum(now - subscriber.last_active < 60 for subscriber in self.rooms.get(match_id, ()))
+
     async def stream(self, match_id: str, socket: WebSocket, db, since: int):
         await socket.accept()
         # Register and read the replay snapshot without yielding to a concurrent publisher.
@@ -68,6 +74,14 @@ class Hub:
                 message = await socket.receive()
                 if message.get('type') == 'websocket.disconnect':
                     return
+                text = message.get('text')
+                if text and len(text) < 200:
+                    try:
+                        activity = json.loads(text)
+                        if isinstance(activity, dict) and activity.get('type') == 'activity' and isinstance(activity.get('active'), bool):
+                            subscriber.last_active = time.monotonic() if activity['active'] else float('-inf')
+                    except ValueError:
+                        pass
 
         tasks = [asyncio.create_task(sender()), asyncio.create_task(receiver())]
         try:

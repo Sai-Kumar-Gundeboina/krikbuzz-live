@@ -2,7 +2,9 @@ import json
 import secrets
 import sqlite3
 import time
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from .cricket import bucket_for, deliver, new_innings, next_prediction, prediction_points, scoreboard, utc_now
 
@@ -19,6 +21,11 @@ CREATE TABLE IF NOT EXISTS balls (
     innings INTEGER NOT NULL, over_number INTEGER NOT NULL, event TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS balls_match_seq ON balls(match_id, seq);
+CREATE INDEX IF NOT EXISTS balls_match_innings ON balls(match_id, innings, seq);
+CREATE TABLE IF NOT EXISTS ai_usage (
+    quota_day TEXT NOT NULL, purpose TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(quota_day, purpose)
+);
 CREATE TABLE IF NOT EXISTS predictions (
     id INTEGER PRIMARY KEY, match_id TEXT NOT NULL REFERENCES matches(id),
     user_id INTEGER NOT NULL REFERENCES users(id), innings INTEGER NOT NULL, over_number INTEGER NOT NULL,
@@ -37,6 +44,10 @@ CREATE TABLE IF NOT EXISTS chat_attempts (
     user_id INTEGER NOT NULL REFERENCES users(id), match_id TEXT NOT NULL, timestamp REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chat_attempts_window ON chat_attempts(user_id, match_id, timestamp);
+CREATE TABLE IF NOT EXISTS ask_attempts (
+    client_key TEXT NOT NULL, timestamp REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ask_attempts_window ON ask_attempts(client_key, timestamp);
 CREATE TABLE IF NOT EXISTS innings_summaries (
     match_id TEXT NOT NULL, innings INTEGER NOT NULL, highlights TEXT NOT NULL, source TEXT NOT NULL,
     PRIMARY KEY(match_id, innings)
@@ -47,7 +58,7 @@ CREATE TABLE IF NOT EXISTS innings_summaries (
 class Database:
     """One connection owned by the ASGI event loop; all write transactions are short and synchronous."""
 
-    def __init__(self, path: str, overs: int):
+    def __init__(self, path: str, overs: int, ai_daily_budget: int = 200):
         if path != ':memory:':
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(path)
@@ -57,10 +68,12 @@ class Database:
         self.connection.execute('PRAGMA journal_mode = WAL')
         self.connection.execute('PRAGMA synchronous = NORMAL')
         self.connection.executescript(SCHEMA)
-        self.connection.execute('PRAGMA user_version = 1')
+        self.connection.execute('PRAGMA user_version = 2')
         with self.connection:
             self.connection.execute('INSERT OR IGNORE INTO matches(id, state) VALUES (?, ?)',
                                     ('demo', json.dumps(new_innings(overs))))
+            self.connection.execute('INSERT OR IGNORE INTO settings VALUES (?, ?)', ('ai_commentary_enabled', '1'))
+            self.connection.execute('INSERT OR IGNORE INTO settings VALUES (?, ?)', ('ai_daily_budget', str(ai_daily_budget)))
 
     def close(self):
         self.connection.close()
@@ -101,6 +114,44 @@ class Database:
     def latest_ball(self, match_id: str) -> dict | None:
         row = self.connection.execute('SELECT event FROM balls WHERE match_id = ? ORDER BY seq DESC LIMIT 1', (match_id,)).fetchone()
         return json.loads(row['event']) if row else None
+
+    def current_match_balls(self, match_id: str, innings: int) -> list[dict]:
+        first = innings if innings % 2 else innings - 1
+        return [json.loads(row['event']) for row in self.connection.execute(
+            'SELECT event FROM balls WHERE match_id=? AND innings BETWEEN ? AND ? ORDER BY seq',
+            (match_id, first, innings))]
+
+    @staticmethod
+    def quota_day() -> str:
+        return datetime.now(ZoneInfo('America/Los_Angeles')).date().isoformat()
+
+    def ai_controls(self) -> dict:
+        values = dict(self.connection.execute("SELECT key,value FROM settings WHERE key IN ('ai_commentary_enabled','ai_daily_budget')"))
+        day = self.quota_day()
+        usage = dict(self.connection.execute('SELECT purpose,requests FROM ai_usage WHERE quota_day=?', (day,)))
+        budget = int(values['ai_daily_budget'])
+        total = sum(usage.values())
+        return {'enabled': values['ai_commentary_enabled'] == '1', 'daily_budget': budget,
+                'requests_today': total, 'remaining': max(0, budget-total), 'usage': usage,
+                'quota_day': day, 'background_limit': budget * 3 // 4}
+
+    def update_ai_controls(self, enabled: bool, budget: int) -> dict:
+        with self.connection:
+            self.connection.executemany('UPDATE settings SET value=? WHERE key=?',
+                                        [(str(int(enabled)), 'ai_commentary_enabled'), (str(budget), 'ai_daily_budget')])
+        return self.ai_controls()
+
+    def reserve_ai_request(self, purpose: str) -> bool:
+        with self.connection:
+            self.connection.execute('BEGIN IMMEDIATE')
+            controls = self.ai_controls()
+            background = purpose in ('commentary', 'summary')
+            limit = controls['background_limit'] if background else controls['daily_budget']
+            if controls['requests_today'] >= limit or (background and not controls['enabled']):
+                return False
+            self.connection.execute('''INSERT INTO ai_usage(quota_day,purpose,requests) VALUES (?,?,1)
+                ON CONFLICT(quota_day,purpose) DO UPDATE SET requests=requests+1''', (controls['quota_day'], purpose))
+            return True
 
     def tick(self, match_id: str = 'demo', outcome: str | None = None) -> tuple[dict, bool]:
         with self.connection:
@@ -173,6 +224,17 @@ class Database:
             if count >= 5:
                 return False
             self.connection.execute('INSERT INTO chat_attempts VALUES (?,?,?)', (user_id, match_id, now))
+            return True
+
+    def reserve_ask(self, client_key: str) -> bool:
+        now = time.time()
+        with self.connection:
+            self.connection.execute('BEGIN IMMEDIATE')
+            self.connection.execute('DELETE FROM ask_attempts WHERE timestamp <= ?', (now - 60,))
+            count = self.connection.execute('SELECT COUNT(*) FROM ask_attempts WHERE client_key=?', (client_key,)).fetchone()[0]
+            if count >= 12:
+                return False
+            self.connection.execute('INSERT INTO ask_attempts VALUES (?,?)', (client_key, now))
             return True
 
     def add_chat(self, match_id: str, user_id: int, text: str) -> dict:

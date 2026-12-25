@@ -76,6 +76,14 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.api('/api/auth/login', {'email': 'fan@example.com', 'password': 'password123'}))[0], 200)
         self.assertEqual((await self.api(root + '/simulate', {}, token))[0], 403)
         self.assertEqual((await self.api(root + '/simulate', {}))[0], 401)
+        controls = {'enabled': False, 'daily_budget': 40}
+        self.assertEqual((await self.api(root + '/ai-controls'))[0], 401)
+        self.assertEqual((await self.api(root + '/ai-controls', token=token))[0], 403)
+        self.assertEqual((await self.api(root + '/ai-controls', controls, token))[0], 403)
+        code, saved = await self.api(root + '/ai-controls', controls, admin['token'])
+        self.assertEqual(code, 200)
+        self.assertEqual((saved['enabled'], saved['daily_budget']), (False, 40))
+        self.assertEqual((await self.api(root + '/ai-controls', token=admin['token']))[1]['daily_budget'], 40)
         _, matches = await self.api('/api/matches')
         self.assertEqual(matches['matches'][0]['id'], 'demo')
         prediction = {'innings': 1, 'over': 1, 'bucket': '6-10'}
@@ -84,6 +92,11 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.api(root + '/predictions', dict(prediction, bucket='0-5'), second['token']))[0], 201)
 
         sockets = await asyncio.gather(*(self.socket(0) for _ in range(50)))
+        await sockets[0].send(json.dumps({'type': 'activity', 'active': False}))
+        await asyncio.sleep(0.05)
+        _, controls_state = await self.api(root + '/ai-controls', token=admin['token'])
+        self.assertEqual(controls_state['active_viewers'], 49)
+        await sockets[0].send(json.dumps({'type': 'activity', 'active': True}))
         start = time.perf_counter()
         _, delivery = await self.api(root + '/simulate', {'outcome': 'WD'}, admin['token'])
         first_ball = delivery['ball']
@@ -128,6 +141,9 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.api(root + '/chat', {'text': 'One more'}, token))[0], 429)
         _, answer = await self.api(root + '/ask', {'question': 'Who is the top scorer?'})
         self.assertIn('runs from', answer['answer'])
+        _, threshold = await self.api(root + '/ask', {'question': 'Who scored more than 20?'})
+        self.assertEqual(threshold['rows'], [])
+        self.assertIn('No matching records', threshold['answer'])
         _, refusal = await self.api(root + '/ask', {'question': 'What is the weather in Mumbai tomorrow?'})
         self.assertIn('don’t have enough information', refusal['answer'])
 

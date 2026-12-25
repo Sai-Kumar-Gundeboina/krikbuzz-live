@@ -25,6 +25,7 @@ class Settings:
     admin_password: str = ''
     gemini_key: str = ''
     gemini_model: str = 'gemini-3.5-flash-lite'
+    ai_daily_budget: int = 200
     origins: tuple[str, ...] = ('http://localhost:5173', 'http://127.0.0.1:5173')
     simulator: bool = True
 
@@ -43,6 +44,7 @@ class Settings:
             admin_password=os.getenv('ADMIN_PASSWORD', ''),
             gemini_key=os.getenv('GEMINI_API_KEY', ''),
             gemini_model=os.getenv('GEMINI_MODEL', 'gemini-3.5-flash-lite'),
+            ai_daily_budget=max(1, min(100000, int(os.getenv('AI_DAILY_BUDGET', '200')))),
             origins=tuple(origin.strip() for origin in os.getenv(
                 'FRONTEND_ORIGINS', 'http://localhost:5173,http://127.0.0.1:5173'
             ).split(',') if origin.strip()),

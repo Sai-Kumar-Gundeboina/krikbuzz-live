@@ -12,10 +12,11 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from .ai import Gemini, answer_question
+from .ai import Gemini
 from .auth import hash_password, issue_token, public_user, verify_password, verify_token
 from .config import ROOT, Settings
 from .database import Database, summary_facts
+from .match_query import answer_question
 from .realtime import Hub
 
 
@@ -75,6 +76,11 @@ class SimulateInput(BaseModel):
     outcome: Literal['0', '1', '2', '3', '4', '6', 'W', 'WD', 'NB'] | None = None
 
 
+class AIControlsInput(BaseModel):
+    enabled: bool
+    daily_budget: int = Field(ge=1, le=100000)
+
+
 async def require_user(request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
     user_id = verify_token(credentials.credentials, request.app.state.secret) if credentials and credentials.scheme.lower() == 'bearer' else None
     user = request.app.state.db.user_by_id(user_id) if user_id else None
@@ -101,7 +107,29 @@ class MatchService:
         self.hub = hub
         self.ai = ai
         self.tasks: set[asyncio.Task] = set()
-        self.commentary_queue: asyncio.Queue = asyncio.Queue(maxsize=256)
+        self.commentary_queue: asyncio.Queue = asyncio.Queue(maxsize=32)
+
+    def ai_status(self) -> dict:
+        controls = self.db.ai_controls()
+        viewers = self.hub.active('demo')
+        if not self.ai.enabled:
+            status = 'unconfigured'
+        elif not controls['enabled']:
+            status = 'paused'
+        elif controls['requests_today'] >= controls['daily_budget']:
+            status = 'quota_exhausted'
+        elif controls['requests_today'] >= controls['background_limit']:
+            status = 'budget_reserved'
+        elif viewers == 0:
+            status = 'idle'
+        elif self.ai.retry_after > time.monotonic():
+            status = 'provider_cooldown'
+        else:
+            status = 'active'
+        return dict(controls, status=status, active_viewers=viewers, provider_configured=self.ai.enabled)
+
+    def background_allowed(self) -> bool:
+        return self.ai_status()['status'] == 'active'
 
     def spawn(self, coroutine):
         task = asyncio.create_task(coroutine)
@@ -120,21 +148,20 @@ class MatchService:
                     batch.append(await asyncio.wait_for(self.commentary_queue.get(), remaining))
                 except TimeoutError:
                     break
-            # Retain a batch across a temporary Gemini failure while the bounded queue buffers new deliveries.
+            # Never spend the background budget after a viewer leaves or an admin pauses commentary.
             for attempt in range(2):
-                cooldown = self.ai.retry_after - time.monotonic()
-                if cooldown > 0:
-                    await asyncio.sleep(cooldown)
+                if not self.background_allowed():
+                    break
                 lines = await self.ai.comment_batch(batch)
                 for seq, line in lines.items():
                     self.db.update_commentary(seq, line)
                     self.hub.publish('demo', {'type': 'commentary', 'ball_seq': seq, 'commentary': line, 'source': 'gemini'})
                 batch = [ball for ball in batch if ball['seq'] not in lines]
-                if not batch or (attempt == 0 and self.ai.retry_after <= time.monotonic() and not lines):
+                if not batch or not lines:
                     break
 
     async def summary(self, ball: dict, facts: list[str]):
-        highlights = await self.ai.summarize(facts)
+        highlights = await self.ai.summarize(facts) if self.background_allowed() else None
         if highlights:
             self.db.update_summary('demo', ball['innings'], highlights)
             self.hub.publish('demo', {'type': 'summary', 'summary': {'innings': ball['innings'], 'highlights': highlights, 'source': 'gemini'}})
@@ -147,14 +174,17 @@ class MatchService:
         if ball['scoreboard']['completed']:
             facts = summary_facts(ball['scoreboard'])
             self.hub.publish('demo', {'type': 'summary', 'summary': {'innings': ball['innings'], 'highlights': facts, 'source': 'live'}})
-            if self.ai.enabled and len(self.tasks) < 32:
+            if self.background_allowed() and len(self.tasks) < 32:
                 self.spawn(self.summary(ball, facts))
-        if self.ai.enabled:
+        if self.background_allowed():
             try:
                 self.commentary_queue.put_nowait(ball)
             except asyncio.QueueFull:
                 # Every delivery already has its immediate, factual commentary.
                 pass
+        else:
+            while not self.commentary_queue.empty():
+                self.commentary_queue.get_nowait()
         return ball
 
     async def run(self, interval: float):
@@ -177,11 +207,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        db = Database(settings.database, settings.overs)
+        db = Database(settings.database, settings.overs, settings.ai_daily_budget)
         app.state.db = db
         app.state.secret = settings.jwt_secret or db.secret()
         app.state.hub = Hub()
-        app.state.ai = Gemini(settings.gemini_key, settings.gemini_model)
+        def reserve_ai(purpose: str) -> bool:
+            if purpose in ('commentary', 'summary') and app.state.hub.active('demo') == 0:
+                return False
+            return db.reserve_ai_request(purpose)
+        app.state.ai = Gemini(settings.gemini_key, settings.gemini_model, reserve_ai)
         app.state.service = MatchService(db, app.state.hub, app.state.ai)
         if settings.admin_email and settings.admin_password:
             if len(settings.admin_password) < 8:
@@ -241,6 +275,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         match = request.app.state.db.match()
         match['online'] = request.app.state.hub.online('demo')
         match['ai_enabled'] = request.app.state.ai.enabled
+        match['ai_status'] = request.app.state.service.ai_status()['status']
+        match['active_viewers'] = request.app.state.hub.active('demo')
         return {'matches': [match]}
 
     @app.get('/api/matches/{match_id}')
@@ -249,6 +285,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         result = db.match(match_id)
         result['online'] = request.app.state.hub.online(match_id)
         result['ai_enabled'] = request.app.state.ai.enabled
+        result['ai_status'] = request.app.state.service.ai_status()['status']
+        result['active_viewers'] = request.app.state.hub.active(match_id)
         return result
 
     @app.get('/api/matches/{match_id}/balls')
@@ -300,11 +338,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {'message': message}
 
     @app.post('/api/matches/{match_id}/ask')
-    async def ask(match_id: str, body: AskInput, request: Request):
+    async def ask(match_id: str, body: AskInput, request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
         db = require_match(request, match_id)
+        if credentials:
+            user = await require_user(request, credentials)
+            client_key = f"user:{user['id']}"
+        else:
+            client_key = f"ip:{request.client.host if request.client else 'unknown'}"
+        if not db.reserve_ask(client_key):
+            raise HTTPException(status_code=429, detail='Please wait a moment before asking another question.', headers={'Retry-After': '60'})
         score = db.match(match_id)['scoreboard']
-        answer = await answer_question(request.app.state.ai, body.question, score, db.latest_ball(match_id))
-        return {'answer': answer}
+        return await answer_question(request.app.state.ai, body.question, score, db.current_match_balls(match_id, score['innings']))
+
+    @app.get('/api/matches/{match_id}/ai-controls')
+    async def ai_controls(match_id: str, request: Request, user=Depends(require_admin)):
+        require_match(request, match_id)
+        return request.app.state.service.ai_status()
+
+    @app.post('/api/matches/{match_id}/ai-controls')
+    async def update_ai_controls(match_id: str, body: AIControlsInput, request: Request, user=Depends(require_admin)):
+        db = require_match(request, match_id)
+        db.update_ai_controls(body.enabled, body.daily_budget)
+        return request.app.state.service.ai_status()
 
     @app.post('/api/matches/{match_id}/simulate')
     async def simulate(match_id: str, request: Request, body: SimulateInput | None = None, user=Depends(require_admin)):

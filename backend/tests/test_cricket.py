@@ -8,6 +8,24 @@ from backend.app.database import Database
 
 
 class CricketTests(unittest.TestCase):
+    def test_daily_ai_budget_persists_and_reserves_interactive_calls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            filename = str(Path(directory) / 'quota.sqlite3')
+            db = Database(filename, 5, ai_daily_budget=4)
+            for _ in range(3):
+                self.assertTrue(db.reserve_ai_request('commentary'))
+            self.assertFalse(db.reserve_ai_request('summary'))
+            self.assertTrue(db.reserve_ai_request('ask'))
+            self.assertFalse(db.reserve_ai_request('moderation'))
+            db.update_ai_controls(False, 8)
+            db.close()
+            db = Database(filename, 5)
+            self.assertEqual(db.ai_controls()['requests_today'], 4)
+            self.assertEqual(db.ai_controls()['daily_budget'], 8)
+            self.assertFalse(db.reserve_ai_request('commentary'))
+            self.assertTrue(db.reserve_ai_request('moderation'))
+            db.close()
+
     def test_extras_and_legal_over(self):
         state = new_innings(2)
         for outcome in ('WD', 'NB', '1', '2', '4', '0', 'W', '0'):

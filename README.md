@@ -1,6 +1,6 @@
 # Krikbuzz Live
 
-A mobile-first, always-live cricket match centre. FastAPI runs a persistent five-over demo simulation, SQLite stores every delivery, and React consumes sequenced REST and WebSocket events. Gemini from Google AI Studio provides commentary, question routing, chat moderation and innings-highlight prioritization when configured.
+A mobile-first, always-live cricket match centre. FastAPI runs a persistent five-over demo simulation, SQLite stores every delivery, and React consumes sequenced REST and WebSocket events. Gemini from Google AI Studio provides viewer-aware commentary, grounded match analytics through safely validated SQL, chat moderation and innings-highlight prioritization when configured.
 
 **Live demo:** [krikbuzz.saikumargundeboina.com](https://krikbuzz.saikumargundeboina.com)
 
@@ -55,6 +55,7 @@ Alternatively, `npm run build` from `frontend` followed by starting FastAPI serv
 | POST | `/api/matches/demo/chat` | Bearer |
 | POST | `/api/matches/demo/ask` | Public |
 | POST | `/api/matches/demo/simulate` | Admin Bearer |
+| GET / POST | `/api/matches/demo/ai-controls` | Admin Bearer |
 
 The current prediction target is the `next_prediction` object in a match snapshot and each ball event. Use its `innings` and `over` fields together with `bucket` (`0-5`, `6-10`, or `11+`). Overs are one-based; `innings` is a strictly increasing internal innings ID across demo cycles. Both the first delivery of an over and an illegal delivery lock that over. A completed or innings-ending partial over is settled atomically with its last ball. Predictions for an unplayed over become void.
 
@@ -81,8 +82,8 @@ flowchart LR
 - Passwords are salted PBKDF2-HMAC-SHA256 hashes with 600,000 rounds. Signed HS256 JWTs expire after seven days. Roles are stored and checked in the database. Public signup always creates a fan.
 - Predictions use unique constraints and a transaction to check the open over, insert the prediction and settle all pending records only once. A leaderboard is calculated from settled predictions.
 - Chat attempts are persisted in a rolling ten-second window. A local abuse filter and Gemini moderation run before messages are committed. Rejected messages return `422`; rate-limited requests return `429`.
-- AI commentary is requested only after the ball is committed and broadcast. A background worker batches deliveries for up to eight seconds to reduce Google AI Studio request pressure, while each delivery immediately has a factual fallback line. A successful Gemini line updates the stored delivery and is sent as a `commentary` event referencing `ball_seq`.
-- Ask the Match calculates evidence from stored scoreboard and player statistics. Gemini selects a permitted answer ID; the server renders the corresponding verified text. Unsupported questions return a refusal. This means the model cannot insert invented numbers into a match answer. Three evidence-derived innings highlights are optionally prioritized by Gemini.
+- AI commentary is requested only after the ball is committed and broadcast and while viewers are active. Visible browser tabs send an activity heartbeat every 15 seconds; inactivity expires after 60 seconds. Admins can pause background AI and configure a persistent daily request budget, which resets at midnight Pacific time. A quarter of the budget is reserved for interactive questions and moderation. A background worker batches deliveries; each delivery immediately has a factual fallback line. A successful Gemini line is persisted and sent as a `commentary` event referencing `ball_seq`.
+- Ask the Match creates a disposable SQLite snapshot containing only current match batting, bowling, innings and deliveries. Gemini generates a single SELECT query over this allowlisted schema. SQLGlot validates the query, SQLite enforces read-only execution with an authorizer and work limit, and the server renders the actual rows. No user accounts, chat or credentials enter the snapshot. Common statistical questions have a deterministic SQL fallback, including threshold questions such as “who scored more than 20?”
 - When a Gemini key is absent or the provider is temporarily unavailable, the app continues using local moderation and deterministic verified answers/commentary. The UI identifies whether Gemini is configured. The default model is configurable via `GEMINI_MODEL`.
 
 ## Tests

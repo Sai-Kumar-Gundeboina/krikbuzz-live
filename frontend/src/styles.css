@@ -20,6 +20,137 @@
   --accent: #c4f56b;
   --radius: 17px;
 }
+
+.account-role {
+  font-size: 9px;
+  font-weight: 750;
+  color: #d0f5a9;
+  background: #415a3b;
+  padding: 4px 6px;
+  border-radius: 5px;
+}
+.ai-controls-content {
+  padding: 15px 19px 17px;
+}
+.ai-control-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 650;
+  color: #557861;
+  margin-bottom: 14px;
+}
+.ai-state-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #d9a84b;
+  flex-shrink: 0;
+}
+.ai-state-dot.active {
+  background: #59ae70;
+  box-shadow: 0 0 0 4px #dcefe0;
+}
+.ai-control-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin: 0 0 10px;
+}
+.ai-control-metrics > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border: 1px solid #e1e9e0;
+  background: #f8faf7;
+  border-radius: 8px;
+  padding: 9px 7px;
+}
+.ai-control-metrics strong {
+  color: #315a3e;
+  font-size: 17px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.ai-control-metrics span {
+  color: #839487;
+  font-size: 10px;
+}
+.ai-budget-progress {
+  height: 5px;
+  background: #e7eee5;
+  border-radius: 5px;
+  margin-bottom: 14px;
+  overflow: hidden;
+}
+.ai-budget-progress > span {
+  display: block;
+  height: 100%;
+  background: #4a9f60;
+  border-radius: 5px;
+}
+.ai-budget-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 14px 0 12px;
+}
+.ai-budget-form label {
+  font-size: 12px;
+  font-weight: 700;
+  color: #4c6d55;
+}
+.ai-budget-form .primary-button {
+  min-height: 40px;
+  padding: 9px 13px;
+}
+.ai-usage-breakdown,
+.ai-control-note {
+  font-size: 11px;
+  color: #829286;
+  line-height: 1.5;
+}
+.ai-control-note {
+  margin-top: 7px;
+}
+.query-answer > p {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.query-table-wrap {
+  overflow-x: auto;
+  margin-top: 9px;
+  border-radius: 6px;
+}
+.query-table {
+  min-width: 180px;
+  font-size: 11px;
+  background: white;
+}
+.query-table th {
+  text-transform: capitalize;
+  white-space: nowrap;
+}
+.query-table td {
+  padding: 8px;
+}
+.query-details {
+  margin-top: 9px;
+  font-size: 10px;
+  color: #718675;
+}
+.query-details summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+.query-details pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: #50725a;
+  font-size: 10px;
+  margin: 7px 0 0;
+}
 * {
   box-sizing: border-box;
 }

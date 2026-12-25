@@ -32,6 +32,9 @@ import {
   saveSession,
 } from "./api";
 import type {
+  AIControls,
+  AIStatus,
+  AskResponse,
   Ball,
   Bucket,
   ChatMessage,
@@ -47,6 +50,15 @@ import { useLiveMatch } from "./useLiveMatch";
 
 const teamNames = { IND: "India", AUS: "Australia" };
 const buckets: Bucket[] = ["0-5", "6-10", "11+"];
+const aiStatusLabels: Record<AIStatus, string> = {
+  active: "AI commentary active",
+  idle: "AI idle · waiting for viewers",
+  paused: "AI paused by admin",
+  quota_exhausted: "Daily AI budget used",
+  budget_reserved: "AI budget reserved for chat and questions",
+  provider_cooldown: "Gemini temporarily unavailable",
+  unconfigured: "Live commentary",
+};
 
 function messageOf(error: unknown) {
   return error instanceof Error ? error.message : "Something went wrong.";
@@ -397,10 +409,12 @@ function LiveFeed({
   balls,
   score,
   summary,
+  aiStatus,
 }: {
   balls: Ball[];
   score: Score;
   summary: Summary | null;
+  aiStatus: AIStatus;
 }) {
   const [tab, setTab] = useState<"live" | "scorecard">("live");
   const currentBalls = balls
@@ -449,22 +463,24 @@ function LiveFeed({
                 <p>Every delivery, as it happens.</p>
               </div>
               <span className="ai-label">
-                <Sparkles size={14} /> AI commentary
+                <Sparkles size={14} />{" "}
+                {aiStatusLabels[aiStatus] || "Live commentary"}
               </span>
             </div>
-            {summary && Math.ceil(summary.innings / 2) === score.match_number && (
-              <div className="summary-box">
-                <div className="summary-title">
-                  <Sparkles size={15} /> Innings {overNumber(summary.innings)}{" "}
-                  recap
+            {summary &&
+              Math.ceil(summary.innings / 2) === score.match_number && (
+                <div className="summary-box">
+                  <div className="summary-title">
+                    <Sparkles size={15} /> Innings {overNumber(summary.innings)}{" "}
+                    recap
+                  </div>
+                  <ul>
+                    {summary.highlights.map((line) => (
+                      <li key={line}>{line}</li>
+                    ))}
+                  </ul>
                 </div>
-                <ul>
-                  {summary.highlights.map((line) => (
-                    <li key={line}>{line}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
+              )}
             {currentBalls.length === 0 ? (
               <div className="empty-state">
                 <Radio size={26} />
@@ -659,9 +675,15 @@ function Leaderboard({
   );
 }
 
-function AskMatch({ aiEnabled }: { aiEnabled: boolean }) {
+function AskMatch({
+  aiEnabled,
+  session,
+}: {
+  aiEnabled: boolean;
+  session: Session | null;
+}) {
   const [question, setQuestion] = useState("");
-  const [answer, setAnswer] = useState("");
+  const [answer, setAnswer] = useState<AskResponse | null>(null);
   const [asked, setAsked] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -670,14 +692,15 @@ function AskMatch({ aiEnabled }: { aiEnabled: boolean }) {
     setLoading(true);
     setError("");
     setAsked(value);
-    setAnswer("");
+    setAnswer(null);
     setQuestion("");
     try {
-      const data = await matchRequest<{ answer: string }>("/ask", {
+      const data = await matchRequest<AskResponse>("/ask", {
         method: "POST",
         body: { question: value },
+        token: session?.token,
       });
-      setAnswer(data.answer);
+      setAnswer(data);
     } catch (e) {
       setError(messageOf(e));
     } finally {
@@ -699,7 +722,12 @@ function AskMatch({ aiEnabled }: { aiEnabled: boolean }) {
       <div className="ask-content">
         <p>Get answers from the live match statistics.</p>
         <div className="question-suggestions">
-          {["Who is the top scorer?", "What is the run rate?"].map((text) => (
+          {[
+            "Who scored more than 20?",
+            "Who is the top scorer?",
+            "How many sixes?",
+            "Who took the most wickets?",
+          ].map((text) => (
             <button
               key={text}
               onClick={() => void ask(text)}
@@ -717,10 +745,47 @@ function AskMatch({ aiEnabled }: { aiEnabled: boolean }) {
               <p>Checking the match data…</p>
             ) : (
               answer && (
-                <p>
-                  <Sparkles size={15} />
-                  {answer}
-                </p>
+                <div className="query-answer">
+                  <p>
+                    <Sparkles size={15} />
+                    {answer.answer}
+                  </p>
+                  {!!answer.rows?.length && answer.columns && (
+                    <div className="query-table-wrap">
+                      <table className="score-table query-table">
+                        <thead>
+                          <tr>
+                            {answer.columns.map((column, index) => (
+                              <th key={index}>{column.replaceAll("_", " ")}</th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {answer.rows.map((row, index) => (
+                            <tr key={index}>
+                              {row.map((value, cell) => (
+                                <td key={cell}>{value ?? "—"}</td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                  {answer.truncated && (
+                    <small>Showing the first 30 records.</small>
+                  )}
+                  {answer.sql && (
+                    <details className="query-details">
+                      <summary>
+                        {answer.source === "gemini"
+                          ? "Gemini-generated read-only SQL"
+                          : "Verified match-data SQL"}
+                      </summary>
+                      <pre>{answer.sql}</pre>
+                    </details>
+                  )}
+                </div>
               )
             )}
           </div>
@@ -1037,6 +1102,155 @@ function AdminPanel({ session }: { session: Session }) {
   );
 }
 
+function AIControlsPanel({ session }: { session: Session }) {
+  const [controls, setControls] = useState<AIControls | null>(null);
+  const [budget, setBudget] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    async function refresh() {
+      try {
+        const data = await matchRequest<AIControls>("/ai-controls", {
+          token: session.token,
+        });
+        if (!cancelled) {
+          setControls(data);
+          setBudget((value) => value || String(data.daily_budget));
+          setError("");
+        }
+      } catch (e) {
+        if (!cancelled) setError(messageOf(e));
+      }
+    }
+    void refresh();
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") void refresh();
+    }, 5000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [session.token]);
+
+  async function update(enabled: boolean, dailyBudget: number) {
+    setBusy(true);
+    setError("");
+    try {
+      const data = await matchRequest<AIControls>("/ai-controls", {
+        method: "POST",
+        token: session.token,
+        body: { enabled, daily_budget: dailyBudget },
+      });
+      setControls(data);
+      setBudget(String(data.daily_budget));
+    } catch (e) {
+      setError(messageOf(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <section className="card ai-controls-card" id="ai-controls">
+      <SectionTitle
+        icon={<ShieldCheck size={19} />}
+        action={<span className="small-label">ADMIN</span>}
+      >
+        AI controls
+      </SectionTitle>
+      <div className="ai-controls-content">
+        {!controls ? (
+          <p className="muted">Loading AI settings…</p>
+        ) : (
+          <>
+            <div className="ai-control-status">
+              <span
+                className={`ai-state-dot ${controls.status === "active" ? "active" : ""}`}
+              />
+              {aiStatusLabels[controls.status]}
+            </div>
+            <div className="ai-control-metrics">
+              <div>
+                <strong>{controls.active_viewers}</strong>
+                <span>Active viewers</span>
+              </div>
+              <div>
+                <strong>
+                  {controls.requests_today}/{controls.daily_budget}
+                </strong>
+                <span>Requests today</span>
+              </div>
+              <div>
+                <strong>{controls.remaining}</strong>
+                <span>Remaining</span>
+              </div>
+            </div>
+            <div
+              className="ai-budget-progress"
+              aria-label="Daily AI budget used"
+            >
+              <span
+                style={{
+                  width: `${Math.min(100, (controls.requests_today / controls.daily_budget) * 100)}%`,
+                }}
+              />
+            </div>
+            <button
+              className="primary-button wide"
+              disabled={busy}
+              onClick={() =>
+                void update(!controls.enabled, controls.daily_budget)
+              }
+            >
+              {controls.enabled
+                ? "Pause AI commentary"
+                : "Enable AI commentary"}
+            </button>
+            <form
+              className="ai-budget-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void update(controls.enabled, Number(budget));
+              }}
+            >
+              <label htmlFor="ai-budget">Daily request budget</label>
+              <div className="input-row">
+                <input
+                  id="ai-budget"
+                  type="number"
+                  min={1}
+                  max={100000}
+                  required
+                  value={budget}
+                  onChange={(event) => setBudget(event.target.value)}
+                />
+                <button
+                  className="primary-button"
+                  disabled={busy || Number(budget) === controls.daily_budget}
+                >
+                  Save
+                </button>
+              </div>
+            </form>
+            <div className="ai-usage-breakdown">
+              Commentary {controls.usage.commentary || 0} · Ask{" "}
+              {controls.usage.ask || 0} · Moderation{" "}
+              {controls.usage.moderation || 0} · Recaps{" "}
+              {controls.usage.summary || 0}
+            </div>
+            <p className="ai-control-note">
+              25% of budget reserved for chat and questions. Resets at midnight
+              Pacific time. Background AI sleeps when no viewers are active.
+            </p>
+          </>
+        )}
+        {error && <Notice error>{error}</Notice>}
+      </div>
+    </section>
+  );
+}
+
 function App() {
   const live = useLiveMatch();
   const [session, setSession] = useState<Session | null>(readSession);
@@ -1051,14 +1265,25 @@ function App() {
     const active = session;
     void request<{ user: Session["user"] }>("/api/auth/me", {
       token: active.token,
-    }).catch((error) => {
-      if (error instanceof ApiError && error.status === 401) {
-        saveSession(null);
-        setSession((current) =>
-          current?.token === active.token ? null : current,
-        );
-      }
-    });
+    })
+      .then(({ user }) => {
+        if (JSON.stringify(user) !== JSON.stringify(active.user)) {
+          const refreshed = { token: active.token, user };
+          setSession((current) => {
+            if (current?.token !== active.token) return current;
+            saveSession(refreshed);
+            return refreshed;
+          });
+        }
+      })
+      .catch((error) => {
+        if (error instanceof ApiError && error.status === 401) {
+          saveSession(null);
+          setSession((current) =>
+            current?.token === active.token ? null : current,
+          );
+        }
+      });
   }, [session]);
 
   useEffect(() => {
@@ -1153,6 +1378,9 @@ function App() {
                 >
                   <span className="avatar">{initial(session.user.name)}</span>
                   <span className="account-name">{session.user.name}</span>
+                  {session.user.role === "admin" && (
+                    <span className="account-role">Admin</span>
+                  )}
                   <ChevronDown size={15} />
                 </button>
                 {accountMenu && (
@@ -1250,6 +1478,7 @@ function App() {
                   balls={live.balls}
                   score={live.match.scoreboard}
                   summary={live.summary}
+                  aiStatus={live.match.ai_status}
                 />
                 <Leaderboard leaders={live.leaders} session={session} />
               </div>
@@ -1262,7 +1491,7 @@ function App() {
                   onLogin={() => setAuthMode("login")}
                   onSubmit={submitPrediction}
                 />
-                <AskMatch aiEnabled={live.match.ai_enabled} />
+                <AskMatch aiEnabled={live.match.ai_enabled} session={session} />
                 <FanChat
                   messages={live.messages}
                   session={session}
@@ -1270,7 +1499,10 @@ function App() {
                   addMessage={live.addMessage}
                 />
                 {session?.user.role === "admin" && (
-                  <AdminPanel session={session} />
+                  <>
+                    <AdminPanel session={session} />
+                    <AIControlsPanel session={session} />
+                  </>
                 )}
               </aside>
             </div>

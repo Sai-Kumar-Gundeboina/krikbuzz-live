@@ -97,7 +97,37 @@ export type Match = {
   next_prediction: PredictionTarget;
   online: number;
   ai_enabled: boolean;
+  ai_status: AIStatus;
+  active_viewers: number;
   summary: Summary | null;
+};
+export type AIStatus =
+  | "active"
+  | "idle"
+  | "paused"
+  | "quota_exhausted"
+  | "budget_reserved"
+  | "provider_cooldown"
+  | "unconfigured";
+export type AIControls = {
+  enabled: boolean;
+  daily_budget: number;
+  requests_today: number;
+  remaining: number;
+  background_limit: number;
+  quota_day: string;
+  usage: Record<string, number>;
+  status: AIStatus;
+  active_viewers: number;
+  provider_configured: boolean;
+};
+export type AskResponse = {
+  answer: string;
+  source?: "gemini" | "match_data";
+  sql?: string;
+  columns?: string[];
+  rows?: (string | number | null)[][];
+  truncated?: boolean;
 };
 export type Leader = {
   user_id: number;

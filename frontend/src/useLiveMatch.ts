@@ -38,6 +38,36 @@ export function useLiveMatch() {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let delay = 500;
 
+    function sendActivity() {
+      if (socket?.readyState === WebSocket.OPEN) {
+        socket.send(
+          JSON.stringify({
+            type: "activity",
+            active: document.visibilityState === "visible",
+          }),
+        );
+      }
+    }
+
+    function refreshAIStatus() {
+      if (document.visibilityState !== "visible") return;
+      void matchRequest<Match>()
+        .then((data) => {
+          if (!stopped)
+            setMatch((current) =>
+              current
+                ? {
+                    ...current,
+                    ai_status: data.ai_status,
+                    active_viewers: data.active_viewers,
+                    ai_enabled: data.ai_enabled,
+                  }
+                : current,
+            );
+        })
+        .catch(() => undefined);
+    }
+
     function refreshAuxiliary() {
       const version = leaderVersion.current;
       void matchRequest<{ messages: ChatMessage[] }>("/chat")
@@ -120,6 +150,8 @@ export function useLiveMatch() {
         delay = 500;
         setConnection("live");
         setError("");
+        sendActivity();
+        refreshAIStatus();
         refreshAuxiliary();
       };
       socket.onmessage = (message) => {
@@ -172,6 +204,11 @@ export function useLiveMatch() {
     }
 
     void initialize();
+    const heartbeat = setInterval(() => {
+      sendActivity();
+      refreshAIStatus();
+    }, 15000);
+    document.addEventListener("visibilitychange", sendActivity);
     const offline = () => {
       setConnection("offline");
       socket?.close();
@@ -180,8 +217,10 @@ export function useLiveMatch() {
     return () => {
       stopped = true;
       clearTimeout(timer);
+      clearInterval(heartbeat);
       socket?.close();
       window.removeEventListener("offline", offline);
+      document.removeEventListener("visibilitychange", sendActivity);
     };
   }, []);
 
