@@ -1,0 +1,321 @@
+import asyncio
+import logging
+import re
+import sqlite3
+import time
+from contextlib import asynccontextmanager
+from typing import Literal
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, field_validator
+
+from .ai import Gemini, answer_question
+from .auth import hash_password, issue_token, public_user, verify_password, verify_token
+from .config import ROOT, Settings
+from .database import Database, summary_facts
+from .realtime import Hub
+
+
+logger = logging.getLogger(__name__)
+bearer = HTTPBearer(auto_error=False)
+
+
+class Login(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
+
+    @field_validator('email')
+    @classmethod
+    def validate_email(cls, value: str) -> str:
+        value = value.strip().lower()
+        if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', value):
+            raise ValueError('Enter a valid email address')
+        return value
+
+
+class Signup(Login):
+    password: str = Field(min_length=8, max_length=128)
+    name: str = Field(min_length=1, max_length=80)
+
+    @field_validator('name')
+    @classmethod
+    def clean_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError('Name is required')
+        return value
+
+
+class PredictionInput(BaseModel):
+    innings: int = Field(ge=1)
+    over: int = Field(ge=1, le=20)
+    bucket: Literal['0-5', '6-10', '11+']
+
+
+class ChatInput(BaseModel):
+    text: str = Field(min_length=1, max_length=500)
+
+    @field_validator('text')
+    @classmethod
+    def nonempty(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError('Message cannot be empty')
+        return value
+
+
+class AskInput(BaseModel):
+    question: str = Field(min_length=1, max_length=500)
+
+
+class SimulateInput(BaseModel):
+    outcome: Literal['0', '1', '2', '3', '4', '6', 'W', 'WD', 'NB'] | None = None
+
+
+async def require_user(request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
+    user_id = verify_token(credentials.credentials, request.app.state.secret) if credentials and credentials.scheme.lower() == 'bearer' else None
+    user = request.app.state.db.user_by_id(user_id) if user_id else None
+    if not user:
+        raise HTTPException(status_code=401, detail='Sign in to continue', headers={'WWW-Authenticate': 'Bearer'})
+    return user
+
+
+async def require_admin(user=Depends(require_user)):
+    if user['role'] != 'admin':
+        raise HTTPException(status_code=403, detail='Administrator access required')
+    return user
+
+
+def require_match(request: Request, match_id: str):
+    if match_id != 'demo':
+        raise HTTPException(status_code=404, detail='Match not found')
+    return request.app.state.db
+
+
+class MatchService:
+    def __init__(self, db: Database, hub: Hub, ai: Gemini):
+        self.db = db
+        self.hub = hub
+        self.ai = ai
+        self.tasks: set[asyncio.Task] = set()
+        self.commentary_queue: asyncio.Queue = asyncio.Queue(maxsize=256)
+
+    def spawn(self, coroutine):
+        task = asyncio.create_task(coroutine)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def commentary_worker(self):
+        while True:
+            batch = [await self.commentary_queue.get()]
+            deadline = asyncio.get_running_loop().time() + 8
+            while len(batch) < 8:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    break
+                try:
+                    batch.append(await asyncio.wait_for(self.commentary_queue.get(), remaining))
+                except TimeoutError:
+                    break
+            # Retain a batch across a temporary Gemini failure while the bounded queue buffers new deliveries.
+            for attempt in range(2):
+                cooldown = self.ai.retry_after - time.monotonic()
+                if cooldown > 0:
+                    await asyncio.sleep(cooldown)
+                lines = await self.ai.comment_batch(batch)
+                for seq, line in lines.items():
+                    self.db.update_commentary(seq, line)
+                    self.hub.publish('demo', {'type': 'commentary', 'ball_seq': seq, 'commentary': line, 'source': 'gemini'})
+                batch = [ball for ball in batch if ball['seq'] not in lines]
+                if not batch or (attempt == 0 and self.ai.retry_after <= time.monotonic() and not lines):
+                    break
+
+    async def summary(self, ball: dict, facts: list[str]):
+        highlights = await self.ai.summarize(facts)
+        if highlights:
+            self.db.update_summary('demo', ball['innings'], highlights)
+            self.hub.publish('demo', {'type': 'summary', 'summary': {'innings': ball['innings'], 'highlights': highlights, 'source': 'gemini'}})
+
+    def tick(self, outcome: str | None = None) -> dict:
+        ball, leaderboard_changed = self.db.tick('demo', outcome)
+        self.hub.publish('demo', ball)
+        if leaderboard_changed:
+            self.hub.publish('demo', {'type': 'leaderboard', 'leaderboard': self.db.leaderboard('demo')})
+        if ball['scoreboard']['completed']:
+            facts = summary_facts(ball['scoreboard'])
+            self.hub.publish('demo', {'type': 'summary', 'summary': {'innings': ball['innings'], 'highlights': facts, 'source': 'live'}})
+            if self.ai.enabled and len(self.tasks) < 32:
+                self.spawn(self.summary(ball, facts))
+        if self.ai.enabled:
+            try:
+                self.commentary_queue.put_nowait(ball)
+            except asyncio.QueueFull:
+                # Every delivery already has its immediate, factual commentary.
+                pass
+        return ball
+
+    async def run(self, interval: float):
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                self.tick()
+            except Exception:
+                logger.exception('Demo simulator tick failed')
+
+    async def close(self):
+        tasks = list(self.tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or Settings.from_env()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        db = Database(settings.database, settings.overs)
+        app.state.db = db
+        app.state.secret = settings.jwt_secret or db.secret()
+        app.state.hub = Hub()
+        app.state.ai = Gemini(settings.gemini_key, settings.gemini_model)
+        app.state.service = MatchService(db, app.state.hub, app.state.ai)
+        if settings.admin_email and settings.admin_password:
+            if len(settings.admin_password) < 8:
+                raise RuntimeError('ADMIN_PASSWORD must contain at least 8 characters')
+            existing = db.user_by_email(settings.admin_email)
+            if existing is None:
+                db.create_user(settings.admin_email, 'Match Admin', await asyncio.to_thread(hash_password, settings.admin_password), 'admin')
+            elif existing['role'] != 'admin':
+                logger.warning('Configured admin email belongs to an existing fan; choose another ADMIN_EMAIL.')
+        simulator_task = asyncio.create_task(app.state.service.run(settings.ball_interval)) if settings.simulator else None
+        commentary_task = asyncio.create_task(app.state.service.commentary_worker()) if app.state.ai.enabled else None
+        try:
+            yield
+        finally:
+            if simulator_task:
+                simulator_task.cancel()
+                await asyncio.gather(simulator_task, return_exceptions=True)
+            if commentary_task:
+                commentary_task.cancel()
+                await asyncio.gather(commentary_task, return_exceptions=True)
+            await app.state.service.close()
+            db.close()
+
+    app = FastAPI(title='Krikbuzz Live', version='1.0.0', lifespan=lifespan)
+    app.add_middleware(CORSMiddleware, allow_origins=list(settings.origins), allow_credentials=False,
+                       allow_methods=['GET', 'POST', 'OPTIONS'], allow_headers=['Authorization', 'Content-Type'])
+
+    @app.get('/api/health')
+    async def health():
+        return {'status': 'ok'}
+
+    @app.post('/api/auth/signup', status_code=status.HTTP_201_CREATED)
+    async def signup(body: Signup, request: Request):
+        db = request.app.state.db
+        if db.user_by_email(body.email):
+            raise HTTPException(status_code=409, detail='An account with this email already exists')
+        password_hash = await asyncio.to_thread(hash_password, body.password)
+        try:
+            user = db.create_user(body.email, body.name, password_hash)
+        except sqlite3.IntegrityError:
+            raise HTTPException(status_code=409, detail='An account with this email already exists')
+        return {'token': issue_token(user['id'], request.app.state.secret), 'user': public_user(user)}
+
+    @app.post('/api/auth/login')
+    async def login(body: Login, request: Request):
+        user = request.app.state.db.user_by_email(body.email)
+        if not user or not await asyncio.to_thread(verify_password, body.password, user['password_hash']):
+            raise HTTPException(status_code=401, detail='Invalid email or password')
+        return {'token': issue_token(user['id'], request.app.state.secret), 'user': public_user(user)}
+
+    @app.get('/api/auth/me')
+    async def me(user=Depends(require_user)):
+        return {'user': public_user(user)}
+
+    @app.get('/api/matches')
+    async def matches(request: Request):
+        match = request.app.state.db.match()
+        match['online'] = request.app.state.hub.online('demo')
+        match['ai_enabled'] = request.app.state.ai.enabled
+        return {'matches': [match]}
+
+    @app.get('/api/matches/{match_id}')
+    async def match(match_id: str, request: Request):
+        db = require_match(request, match_id)
+        result = db.match(match_id)
+        result['online'] = request.app.state.hub.online(match_id)
+        result['ai_enabled'] = request.app.state.ai.enabled
+        return result
+
+    @app.get('/api/matches/{match_id}/balls')
+    async def balls(match_id: str, request: Request, since: int = Query(0, ge=0)):
+        return {'balls': require_match(request, match_id).balls(match_id, since)}
+
+    @app.websocket('/ws')
+    async def websocket(socket: WebSocket, matchId: str = 'demo', since: int = Query(0, ge=0)):
+        if matchId != 'demo':
+            await socket.close(code=1008, reason='Match not found')
+            return
+        db = socket.app.state.db
+        # Clamp a cursor from another database so the reconnect cannot silently suppress future balls.
+        since = min(since, db.state(matchId)['last_seq'])
+        await socket.app.state.hub.stream(matchId, socket, db, since)
+
+    @app.post('/api/matches/{match_id}/predictions', status_code=201)
+    async def predict(match_id: str, body: PredictionInput, request: Request, user=Depends(require_user)):
+        db = require_match(request, match_id)
+        try:
+            prediction = db.create_prediction(match_id, user['id'], body.innings, body.over, body.bucket)
+        except sqlite3.IntegrityError:
+            raise HTTPException(status_code=409, detail='You already predicted this over')
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error))
+        return {'prediction': prediction}
+
+    @app.get('/api/matches/{match_id}/predictions')
+    async def predictions(match_id: str, request: Request, user=Depends(require_user)):
+        return {'predictions': require_match(request, match_id).predictions(match_id, user['id'])}
+
+    @app.get('/api/matches/{match_id}/leaderboard')
+    async def leaderboard(match_id: str, request: Request):
+        return {'leaderboard': require_match(request, match_id).leaderboard(match_id)}
+
+    @app.get('/api/matches/{match_id}/chat')
+    async def chat_history(match_id: str, request: Request):
+        return {'messages': require_match(request, match_id).chat_history(match_id)}
+
+    @app.post('/api/matches/{match_id}/chat', status_code=201)
+    async def chat(match_id: str, body: ChatInput, request: Request, user=Depends(require_user)):
+        db = require_match(request, match_id)
+        if not db.reserve_chat(match_id, user['id']):
+            raise HTTPException(status_code=429, detail='You can send 5 messages per 10 seconds. Please wait a moment.', headers={'Retry-After': '10'})
+        if not await request.app.state.ai.moderate(body.text):
+            raise HTTPException(status_code=422, detail='This message was blocked by chat moderation.')
+        message = db.add_chat(match_id, user['id'], body.text)
+        request.app.state.hub.publish(match_id, {'type': 'chat', 'message': message})
+        return {'message': message}
+
+    @app.post('/api/matches/{match_id}/ask')
+    async def ask(match_id: str, body: AskInput, request: Request):
+        db = require_match(request, match_id)
+        score = db.match(match_id)['scoreboard']
+        answer = await answer_question(request.app.state.ai, body.question, score, db.latest_ball(match_id))
+        return {'answer': answer}
+
+    @app.post('/api/matches/{match_id}/simulate')
+    async def simulate(match_id: str, request: Request, body: SimulateInput | None = None, user=Depends(require_admin)):
+        require_match(request, match_id)
+        return {'ball': request.app.state.service.tick(body.outcome if body else None)}
+
+    frontend = ROOT / 'frontend' / 'dist'
+    if frontend.is_dir():
+        app.mount('/', StaticFiles(directory=frontend, html=True), name='frontend')
+    return app
+
+
+app = create_app()
+
