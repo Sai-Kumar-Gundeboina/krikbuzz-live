@@ -1,0 +1,113 @@
+# Krikbuzz Live
+
+A mobile-first, always-live cricket match centre. FastAPI runs a persistent five-over demo simulation, SQLite stores every delivery, and React consumes sequenced REST and WebSocket events. Gemini from Google AI Studio provides commentary, question routing, chat moderation and innings-highlight prioritization when configured.
+
+## Run locally
+
+From the repository root, create an isolated Python environment and install the requirements.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+```
+
+On macOS/Linux, use `source .venv/bin/activate`, `pip install -r backend/requirements.txt`, and `cp -n .env.example .env`.
+
+Enter your Google AI Studio API key in `GEMINI_API_KEY` in the root `.env`. Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` to create the designated administrator on the first startup. The password must contain at least eight characters. The remaining defaults work locally. A random JWT signing secret is persisted in SQLite if `JWT_SECRET` is empty.
+
+Start the backend in one terminal:
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+```
+
+Start the frontend in another terminal:
+
+```powershell
+cd frontend
+npm ci
+npm run dev
+```
+
+Open [http://localhost:5173](http://localhost:5173). The backend API documentation is at [http://localhost:8000/docs](http://localhost:8000/docs).
+
+Alternatively, `npm run build` from `frontend` followed by starting FastAPI serves the production website directly from [http://localhost:8000](http://localhost:8000). The root `docker-compose.yml` does both builds and persists the match database in a volume with `docker compose up --build`.
+
+## API contract
+
+| Method | Path | Auth |
+| --- | --- | --- |
+| GET | `/api/health` | Public |
+| POST | `/api/auth/signup` | Public |
+| POST | `/api/auth/login` | Public |
+| GET | `/api/auth/me` | Bearer |
+| GET | `/api/matches` | Public |
+| GET | `/api/matches/demo` | Public |
+| GET | `/api/matches/demo/balls?since=0` | Public |
+| WS | `/ws?matchId=demo&since=0` | Public |
+| POST | `/api/matches/demo/predictions` | Bearer |
+| GET | `/api/matches/demo/predictions` | Bearer |
+| GET | `/api/matches/demo/leaderboard` | Public |
+| GET | `/api/matches/demo/chat` | Public |
+| POST | `/api/matches/demo/chat` | Bearer |
+| POST | `/api/matches/demo/ask` | Public |
+| POST | `/api/matches/demo/simulate` | Admin Bearer |
+
+The current prediction target is the `next_prediction` object in a match snapshot and each ball event. Use its `innings` and `over` fields together with `bucket` (`0-5`, `6-10`, or `11+`). Overs are one-based; `innings` is a strictly increasing internal innings ID across demo cycles. Both the first delivery of an over and an illegal delivery lock that over. A completed or innings-ending partial over is settled atomically with its last ball. Predictions for an unplayed over become void.
+
+The simulate route accepts an optional `{ "outcome": "W" }` body for a specific demonstration delivery (valid outcomes `0`, `1`, `2`, `3`, `4`, `6`, `W`, `WD`, `NB`), or generates a random delivery with an empty body.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  React -->|REST and WebSocket| FastAPI
+  Simulator --> Engine[Cricket engine]
+  FastAPI --> SQLite[(SQLite WAL)]
+  Engine --> SQLite
+  SQLite -->|Committed deliveries| Hub[WebSocket hub]
+  Hub --> React
+  Engine -->|Async work| AI[Gemini]
+  AI --> SQLite
+  AI --> Hub
+```
+
+- Native SQLite with a versioned schema, WAL and indexed delivery history. All state and prediction mutations happen in transactions on a single event-loop-owned connection. This deployment deliberately uses one FastAPI worker and one simulator.
+- The simulator generates a delivery every 2.5 seconds by default, across two innings and continuous match cycles. Wides/no-balls score extras without incrementing legal balls. Run rate uses `runs * 6 / legal_balls`.
+- Ball `seq` is a database-assigned integer, never reset between innings or matches. Registration and the replay snapshot read are synchronous with respect to the event loop. New balls wait in each connection's bounded queue during replay. Slow consumers can reconnect from their last received sequence. Live events are serialized once before fan-out.
+- Passwords are salted PBKDF2-HMAC-SHA256 hashes with 600,000 rounds. Signed HS256 JWTs expire after seven days. Roles are stored and checked in the database. Public signup always creates a fan.
+- Predictions use unique constraints and a transaction to check the open over, insert the prediction and settle all pending records only once. A leaderboard is calculated from settled predictions.
+- Chat attempts are persisted in a rolling ten-second window. A local abuse filter and Gemini moderation run before messages are committed. Rejected messages return `422`; rate-limited requests return `429`.
+- AI commentary is requested only after the ball is committed and broadcast. A background worker batches deliveries for up to eight seconds to reduce Google AI Studio request pressure, while each delivery immediately has a factual fallback line. A successful Gemini line updates the stored delivery and is sent as a `commentary` event referencing `ball_seq`.
+- Ask the Match calculates evidence from stored scoreboard and player statistics. Gemini selects a permitted answer ID; the server renders the corresponding verified text. Unsupported questions return a refusal. This means the model cannot insert invented numbers into a match answer. Three evidence-derived innings highlights are optionally prioritized by Gemini.
+- When a Gemini key is absent or the provider is temporarily unavailable, the app continues using local moderation and deterministic verified answers/commentary. The UI identifies whether Gemini is configured. The default model is configurable via `GEMINI_MODEL`.
+
+## Tests
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s backend/tests -v
+cd frontend
+npm run build
+```
+
+The tests use disposable databases and a local Uvicorn server. They cover extras and legal overs, match looping, prediction scoring, persistent sequence recovery, password/JWT validation, auth roles, the required API contract, 50 simultaneous WebSocket clients, replay ordering, live-after-replay delivery, moderation, chat rate limits and match-grounded answers.
+
+## Deployment
+
+The React frontend can be hosted by Vercel or AWS Amplify. Set the root directory to `frontend` for Vercel (Vite build preset) or use the included `amplify.yml` at the repository root for Amplify Hosting. For split hosting, set the build environment variable `VITE_API_URL` to the public HTTPS address of the FastAPI server and add the frontend's origin to `FRONTEND_ORIGINS` on the backend.
+
+The Python/SQLite service needs an always-on process and persistent disk or volume. Deploy the supplied Docker image to an AWS EC2 instance or another long-running container host, with HTTPS and WebSocket upgrades forwarded to port 8000. A single container can also serve the frontend, eliminating the need for split hosting. Run one Uvicorn worker until shared storage and a cross-instance event bus are introduced.
+
+Official documentation: [Vercel backend deployment](https://vercel.com/docs/frameworks/backend), [Amplify Hosting](https://docs.aws.amazon.com/amplify/latest/userguide/welcome.html), [Gemini API model catalog](https://ai.google.dev/gemini-api/docs/models).
+
+## Hackathon walkthrough
+
+1. Open two browser windows and watch the same balls arrive.
+2. Sign up to the app, then lock a prediction for the next over. The leaderboard updates automatically after settlement.
+3. Post a chat message and demonstrate the moderation and rate-limit responses.
+4. Ask who has the most runs, then ask about an unsupported topic to demonstrate grounding and refusal.
+5. Disconnect a WebSocket client and reconnect from its last sequence; both clients regain the same ordered feed.
+6. Sign in as the administrator and trigger a wicket or six from Admin controls.
+
+At 100,000 simultaneous fans, a single process would be limited by socket count, per-client buffers and network throughput. Split the simulator into one producer, move transactions to PostgreSQL, and distribute committed events through Redis pub/sub or streams to multiple WebSocket hubs. Each hub can reconstruct missed balls from the shared delivery store. Keep the same sequence and reconnect protocol.

@@ -1,0 +1,14 @@
+services:
+  krikbuzz:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file: .env
+    environment:
+      DATABASE_PATH: /app/data/krikbuzz.sqlite3
+    volumes:
+      - match-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  match-data:
