@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import {
   Activity,
+  Bell,
+  BellRing,
   ArrowDownRight,
   ArrowRight,
   ArrowUpRight,
@@ -54,6 +56,7 @@ import type {
 } from "./types";
 import { useLiveMatch } from "./useLiveMatch";
 import { useInstall } from "./useInstall";
+import { useWicketAlerts } from "./useWicketAlerts";
 import { useVoiceInput, useVoiceOutput } from "./useVoice";
 
 const teamNames = { IND: "India", AUS: "Australia" };
@@ -1351,6 +1354,7 @@ function App() {
   const live = useLiveMatch();
   const { canInstall, install } = useInstall();
   const connected = live.connection === "live";
+  const alerts = useWicketAlerts(connected);
   const [session, setSession] = useState<Session | null>(readSession);
   const [authMode, setAuthMode] = useState<"login" | "signup" | null>(null);
   const [predictions, setPredictions] = useState<Prediction[]>([]);
@@ -1525,9 +1529,13 @@ function App() {
           </div>
           <div className="heading-actions">
             {canInstall && <button className="install-button" onClick={install}><Download size={16} /> Install app</button>}
+            <button className={`wicket-alert-button ${alerts.subscribed ? "enabled" : ""}`} aria-pressed={alerts.subscribed} title="Receive a notification for every demo wicket, even when the app is closed" disabled={alerts.disabled} onClick={alerts.toggle}>
+              {alerts.subscribed ? <BellRing size={16} /> : <Bell size={16} />} {alerts.busy ? "Updating…" : alerts.subscribed ? "Alerts on" : "Wicket alerts"}
+            </button>
             <span className="demo-label"><Flame size={17} /> Always-live demo</span>
           </div>
         </div>
+        {alerts.message && <div className="wicket-alert-message" role="status">{alerts.message}</div>}
         {!connected && live.match && <div className="offline-banner" role="status">
           <WifiOff size={21} />
           <div><strong>{live.connection === "offline" ? "Offline scorecard" : "Connecting · saved scorecard"}</strong>

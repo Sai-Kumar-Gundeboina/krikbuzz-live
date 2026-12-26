@@ -52,6 +52,12 @@ CREATE TABLE IF NOT EXISTS innings_summaries (
     match_id TEXT NOT NULL, innings INTEGER NOT NULL, highlights TEXT NOT NULL, source TEXT NOT NULL,
     PRIMARY KEY(match_id, innings)
 );
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    endpoint TEXT PRIMARY KEY, auth TEXT NOT NULL, p256dh TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS push_attempts (client_key TEXT NOT NULL, timestamp REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS push_attempts_window ON push_attempts(client_key, timestamp);
 '''
 
 
@@ -68,7 +74,7 @@ class Database:
         self.connection.execute('PRAGMA journal_mode = WAL')
         self.connection.execute('PRAGMA synchronous = NORMAL')
         self.connection.executescript(SCHEMA)
-        self.connection.execute('PRAGMA user_version = 2')
+        self.connection.execute('PRAGMA user_version = 3')
         with self.connection:
             self.connection.execute('INSERT OR IGNORE INTO matches(id, state) VALUES (?, ?)',
                                     ('demo', json.dumps(new_innings(overs))))
@@ -82,6 +88,43 @@ class Database:
         with self.connection:
             self.connection.execute('INSERT OR IGNORE INTO settings VALUES (?, ?)', ('jwt_secret', secrets.token_urlsafe(48)))
             return self.connection.execute('SELECT value FROM settings WHERE key = ?', ('jwt_secret',)).fetchone()[0]
+
+    def push_private_key(self, generated: str) -> str:
+        with self.connection:
+            self.connection.execute('INSERT OR IGNORE INTO settings VALUES (?, ?)', ('push_vapid_private', generated))
+            return self.connection.execute('SELECT value FROM settings WHERE key = ?', ('push_vapid_private',)).fetchone()[0]
+
+    def reserve_push(self, client_key: str) -> bool:
+        now = time.time()
+        with self.connection:
+            self.connection.execute('DELETE FROM push_attempts WHERE timestamp <= ?', (now - 60,))
+            count = self.connection.execute('SELECT COUNT(*) FROM push_attempts WHERE client_key=?', (client_key,)).fetchone()[0]
+            if count >= 20:
+                return False
+            self.connection.execute('INSERT INTO push_attempts VALUES (?,?)', (client_key, now))
+            return True
+
+    def subscribe_push(self, endpoint: str, auth: str, p256dh: str):
+        with self.connection:
+            existing = self.connection.execute('SELECT auth FROM push_subscriptions WHERE endpoint=?', (endpoint,)).fetchone()
+            if existing:
+                if not secrets.compare_digest(existing['auth'], auth):
+                    raise PermissionError('Subscription credentials do not match')
+                self.connection.execute('UPDATE push_subscriptions SET p256dh=? WHERE endpoint=?', (p256dh, endpoint))
+            else:
+                if self.connection.execute('SELECT COUNT(*) FROM push_subscriptions').fetchone()[0] >= 1000:
+                    raise OverflowError('Notification capacity reached. Try again later.')
+                self.connection.execute('INSERT INTO push_subscriptions VALUES (?,?,?,?)', (endpoint, auth, p256dh, utc_now()))
+
+    def is_push_subscribed(self, endpoint: str, auth: str) -> bool:
+        return self.connection.execute('SELECT 1 FROM push_subscriptions WHERE endpoint=? AND auth=?', (endpoint, auth)).fetchone() is not None
+
+    def unsubscribe_push(self, endpoint: str, auth: str):
+        with self.connection:
+            self.connection.execute('DELETE FROM push_subscriptions WHERE endpoint=? AND auth=?', (endpoint, auth))
+
+    def push_subscriptions(self) -> list[dict]:
+        return [dict(row) for row in self.connection.execute('SELECT endpoint,auth,p256dh FROM push_subscriptions')]
 
     def user_by_email(self, email: str):
         return self.connection.execute('SELECT * FROM users WHERE email = ?', (email,)).fetchone()

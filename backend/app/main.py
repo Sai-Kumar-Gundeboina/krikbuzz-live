@@ -8,6 +8,7 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
@@ -17,6 +18,7 @@ from .auth import hash_password, issue_token, public_user, verify_password, veri
 from .config import ROOT, Settings
 from .database import Database, summary_facts
 from .match_query import answer_question
+from .push import WicketPush, valid_endpoint, valid_keys
 from .realtime import Hub
 
 
@@ -81,6 +83,15 @@ class AIControlsInput(BaseModel):
     daily_budget: int = Field(ge=1, le=100000)
 
 
+class PushDevice(BaseModel):
+    endpoint: str = Field(min_length=1, max_length=4096)
+    auth: str = Field(min_length=1, max_length=64)
+
+
+class PushSubscription(PushDevice):
+    p256dh: str = Field(min_length=1, max_length=128)
+
+
 async def require_user(request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
     user_id = verify_token(credentials.credentials, request.app.state.secret) if credentials and credentials.scheme.lower() == 'bearer' else None
     user = request.app.state.db.user_by_id(user_id) if user_id else None
@@ -102,10 +113,11 @@ def require_match(request: Request, match_id: str):
 
 
 class MatchService:
-    def __init__(self, db: Database, hub: Hub, ai: Gemini):
+    def __init__(self, db: Database, hub: Hub, ai: Gemini, push: WicketPush | None = None):
         self.db = db
         self.hub = hub
         self.ai = ai
+        self.push = push
         self.tasks: set[asyncio.Task] = set()
         self.commentary_queue: asyncio.Queue = asyncio.Queue(maxsize=32)
 
@@ -169,6 +181,8 @@ class MatchService:
     def tick(self, outcome: str | None = None) -> dict:
         ball, leaderboard_changed = self.db.tick('demo', outcome)
         self.hub.publish('demo', ball)
+        if self.push:
+            self.push.enqueue(ball)
         if leaderboard_changed:
             self.hub.publish('demo', {'type': 'leaderboard', 'leaderboard': self.db.leaderboard('demo')})
         if ball['scoreboard']['completed']:
@@ -216,7 +230,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 return False
             return db.reserve_ai_request(purpose)
         app.state.ai = Gemini(settings.gemini_key, settings.gemini_model, reserve_ai)
-        app.state.service = MatchService(db, app.state.hub, app.state.ai)
+        app.state.push = WicketPush(db)
+        app.state.service = MatchService(db, app.state.hub, app.state.ai, app.state.push)
         if settings.admin_email and settings.admin_password:
             if len(settings.admin_password) < 8:
                 raise RuntimeError('ADMIN_PASSWORD must contain at least 8 characters')
@@ -227,6 +242,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 logger.warning('Configured admin email belongs to an existing fan; choose another ADMIN_EMAIL.')
         simulator_task = asyncio.create_task(app.state.service.run(settings.ball_interval)) if settings.simulator else None
         commentary_task = asyncio.create_task(app.state.service.commentary_worker()) if app.state.ai.enabled else None
+        push_task = asyncio.create_task(app.state.push.run())
         try:
             yield
         finally:
@@ -236,6 +252,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if commentary_task:
                 commentary_task.cancel()
                 await asyncio.gather(commentary_task, return_exceptions=True)
+            push_task.cancel()
+            await asyncio.gather(push_task, return_exceptions=True)
             await app.state.service.close()
             db.close()
 
@@ -292,6 +310,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get('/api/matches/{match_id}/balls')
     async def balls(match_id: str, request: Request, since: int = Query(0, ge=0)):
         return {'balls': require_match(request, match_id).balls(match_id, since)}
+
+    @app.get('/api/matches/{match_id}/push/key')
+    async def push_key(match_id: str, request: Request):
+        require_match(request, match_id)
+        return {'public_key': request.app.state.push.public_key}
+
+    @app.post('/api/matches/{match_id}/push/subscribe')
+    async def push_subscribe(match_id: str, body: PushSubscription, request: Request):
+        db = require_match(request, match_id)
+        client = request.headers.get('cf-connecting-ip') or (request.client.host if request.client else 'unknown')
+        if not db.reserve_push(client):
+            raise HTTPException(status_code=429, detail='Too many subscription attempts. Try again in a minute.')
+        if not valid_endpoint(body.endpoint) or not valid_keys(body.auth, body.p256dh):
+            raise HTTPException(status_code=422, detail='Unsupported or invalid browser push subscription')
+        try:
+            db.subscribe_push(body.endpoint, body.auth, body.p256dh)
+        except PermissionError:
+            raise HTTPException(status_code=403, detail='Subscription credentials do not match')
+        except OverflowError as error:
+            raise HTTPException(status_code=503, detail=str(error))
+        return {'subscribed': True}
+
+    @app.post('/api/matches/{match_id}/push/status')
+    async def push_status(match_id: str, body: PushDevice, request: Request):
+        return {'subscribed': require_match(request, match_id).is_push_subscribed(body.endpoint, body.auth)}
+
+    @app.post('/api/matches/{match_id}/push/unsubscribe')
+    async def push_unsubscribe(match_id: str, body: PushDevice, request: Request):
+        require_match(request, match_id).unsubscribe_push(body.endpoint, body.auth)
+        return {'subscribed': False}
 
     @app.websocket('/ws')
     async def websocket(socket: WebSocket, matchId: str = 'demo', since: int = Query(0, ge=0)):
@@ -368,6 +416,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     frontend = ROOT / 'frontend' / 'dist'
     if frontend.is_dir():
+        @app.get('/sw.js', include_in_schema=False)
+        async def service_worker():
+            path = frontend / 'sw.js'
+            if not path.is_file():
+                raise HTTPException(status_code=404, detail='Service worker unavailable')
+            return FileResponse(path, media_type='text/javascript', headers={'Cache-Control': 'no-cache, no-store, must-revalidate'})
+
         app.mount('/', StaticFiles(directory=frontend, html=True), name='frontend')
     return app
 

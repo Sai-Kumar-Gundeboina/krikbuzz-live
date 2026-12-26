@@ -777,6 +777,21 @@ p {
   font-weight: 700;
   white-space: nowrap;
 }
+.wicket-alert-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 12px;
+  border: 1px solid #c8d6c9;
+  border-radius: 9px;
+  color: #244c32;
+  background: #fff;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.wicket-alert-button.enabled { color: #194a2c; background: #e4f8d2; border-color: #a4d78b; }
+.wicket-alert-button:disabled { opacity: .55; cursor: wait; }
+.wicket-alert-message { margin: -5px 0 14px; color: #375747; font-size: 13px; line-height: 1.5; }
 .offline-banner {
   display: flex;
   gap: 12px;

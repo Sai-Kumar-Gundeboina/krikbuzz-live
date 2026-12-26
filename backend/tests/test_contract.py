@@ -8,9 +8,12 @@ from urllib.request import Request, urlopen
 
 import uvicorn
 from websockets.asyncio.client import connect
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from backend.app.config import Settings
 from backend.app.main import create_app
+from backend.app.push import encode
 
 
 class ContractTests(unittest.IsolatedAsyncioTestCase):
@@ -61,6 +64,24 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
                 event = json.loads(await socket.recv())
                 if event['type'] == event_type:
                     return event
+
+    async def test_wicket_notification_subscription_api(self):
+        root = '/api/matches/demo/push'
+        code, key = await self.api(root + '/key')
+        self.assertEqual(code, 200)
+        self.assertEqual((await self.api(root + '/key'))[1], key)
+        device = ec.generate_private_key(ec.SECP256R1())
+        subscription = {'endpoint': 'https://fcm.googleapis.com/fcm/send/test-contract', 'auth': encode(b'0123456789abcdef'),
+                        'p256dh': encode(device.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint))}
+        self.assertEqual((await self.api(root + '/subscribe', dict(subscription, endpoint='https://127.0.0.1/private')))[0], 422)
+        self.assertEqual(await self.api(root + '/subscribe', subscription), (200, {'subscribed': True}))
+        self.assertEqual(await self.api(root + '/status', subscription), (200, {'subscribed': True}))
+        invalid = dict(subscription, auth=encode(b'fedcba9876543210'))
+        self.assertEqual((await self.api(root + '/subscribe', invalid))[0], 403)
+        self.assertEqual(await self.api(root + '/unsubscribe', invalid), (200, {'subscribed': False}))
+        self.assertEqual(await self.api(root + '/status', subscription), (200, {'subscribed': True}))
+        self.assertEqual(await self.api(root + '/unsubscribe', subscription), (200, {'subscribed': False}))
+        self.assertEqual(await self.api(root + '/status', subscription), (200, {'subscribed': False}))
 
     async def test_contract_and_fifty_clients(self):
         root = '/api/matches/demo'

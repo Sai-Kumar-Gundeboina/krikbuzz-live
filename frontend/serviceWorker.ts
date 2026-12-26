@@ -41,5 +41,33 @@ self.addEventListener('fetch', event => {
     })());
   }
 });
+self.addEventListener('push', event => {
+  event.waitUntil((async () => {
+    let payload;
+    try { payload = event.data?.json(); } catch { return; }
+    if (payload?.type !== 'wicket' || !Number.isInteger(payload.seq)) return;
+    await self.registration.showNotification(payload.title, {
+      body: payload.body,
+      icon: '/icons/icon-192.png',
+      badge: '/icons/icon-192.png',
+      tag: 'wicket-' + payload.seq,
+      data: { seq: payload.seq },
+    });
+  })());
+});
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  event.waitUntil((async () => {
+    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    const url = new URL('/#top', self.location.origin).href;
+    for (const client of windows) {
+      if (new URL(client.url).origin === self.location.origin) {
+        const match = await client.navigate(url);
+        return (match || client).focus();
+      }
+    }
+    return self.clients.openWindow(url);
+  })());
+});
 `;
 }

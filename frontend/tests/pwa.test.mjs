@@ -62,3 +62,27 @@ test("service worker precaches the shell, serves it offline, and bypasses privat
   assert.equal(dispatch("/assets/app.js", { auth: true }), undefined);
   assert.equal(dispatch("/api/matches/demo/chat", { method: "POST" }), undefined);
 });
+
+test("wicket push displays a distinct notification and clicking opens the match", async () => {
+  const handlers = {};
+  const shown = [];
+  const opened = [];
+  vm.runInNewContext(serviceWorker([], "test"), {
+    self: { location: { origin: "https://example.test" }, addEventListener: (type, handler) => { handlers[type] = handler; },
+      registration: { showNotification: async (title, options) => shown.push({ title, options }) },
+      clients: { matchAll: async () => [], openWindow: async (url) => opened.push(url) } },
+    URL,
+  });
+  let finished;
+  handlers.push({ data: { json: () => ({ type: "wicket", seq: 49, title: "Wicket! Rohit Sharma is out", body: "IND 42/2" }) },
+    waitUntil: (promise) => { finished = promise; } });
+  await finished;
+  assert.equal(shown[0].title, "Wicket! Rohit Sharma is out");
+  assert.equal(shown[0].options.tag, "wicket-49");
+  assert.equal(shown[0].options.body, "IND 42/2");
+  let closed = false;
+  handlers.notificationclick({ notification: { close: () => { closed = true; } }, waitUntil: (promise) => { finished = promise; } });
+  await finished;
+  assert.equal(closed, true);
+  assert.deepEqual(opened, ["https://example.test/#top"]);
+});
