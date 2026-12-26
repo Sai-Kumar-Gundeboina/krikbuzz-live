@@ -756,6 +756,43 @@ p {
   gap: 18px;
   align-items: start;
 }
+.dashboard-grid.offline-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+.heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.install-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: #132b1c;
+  background: #c4f56b;
+  border: 1px solid #a7d456;
+  padding: 8px 12px;
+  border-radius: 9px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.offline-banner {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 14px 17px;
+  color: #543c12;
+  background: #fff4d8;
+  border: 1px solid #ead39c;
+  border-radius: 12px;
+  margin-bottom: 16px;
+}
+.offline-banner svg { flex-shrink: 0; }
+.offline-banner p { margin: 3px 0 0; font-size: 13px; }
+.saved-pill { color: #ffe1a1; background: #eab85c22; }
+.offline-grid .feed-card { grid-row: auto; }
+.feed-tabs button:disabled { opacity: .45; cursor: default; }
 .main-column,
 .side-column {
   display: flex;

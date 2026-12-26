@@ -10,6 +10,7 @@ import {
   CircleAlert,
   CircleHelp,
   Clock3,
+  Download,
   Flame,
   LogOut,
   Menu,
@@ -25,6 +26,7 @@ import {
   Target,
   Trophy,
   UserRound,
+  WifiOff,
   X,
   Zap,
 } from "lucide-react";
@@ -51,6 +53,7 @@ import type {
   Summary,
 } from "./types";
 import { useLiveMatch } from "./useLiveMatch";
+import { useInstall } from "./useInstall";
 import { useVoiceInput, useVoiceOutput } from "./useVoice";
 
 const teamNames = { IND: "India", AUS: "Australia" };
@@ -190,7 +193,7 @@ function BallChip({
   );
 }
 
-function Scoreboard({ match, latest }: { match: Match; latest?: Ball }) {
+function Scoreboard({ match, latest, connected }: { match: Match; latest?: Ball; connected: boolean }) {
   const score = match.scoreboard;
   const batting = score.batting,
     bowling = score.bowling;
@@ -200,11 +203,11 @@ function Scoreboard({ match, latest }: { match: Match; latest?: Ball }) {
     (score.legal_balls / (score.max_overs * 6)) * 100,
   );
   return (
-    <section className="score-hero" aria-label="Live scoreboard">
+    <section className="score-hero" aria-label={connected ? "Live scoreboard" : "Saved scoreboard"}>
       <div className="score-hero-inner">
         <div className="score-top">
-          <span className="live-pill">
-            <span className="pulse-dot" /> LIVE MATCH
+          <span className={`live-pill ${connected ? "" : "saved-pill"}`}>
+            {connected ? <><span className="pulse-dot" /> LIVE MATCH</> : <><WifiOff size={13} /> SAVED SCORE</>}
           </span>
           <span className="score-meta">
             {score.max_overs}-over cricket · Demo #{score.match_number}
@@ -415,13 +418,16 @@ function LiveFeed({
   score,
   summary,
   aiStatus,
+  connected,
 }: {
   balls: Ball[];
   score: Score;
   summary: Summary | null;
   aiStatus: AIStatus;
+  connected: boolean;
 }) {
   const [tab, setTab] = useState<"live" | "scorecard">("live");
+  const visibleTab = connected ? tab : "scorecard";
   const currentBalls = balls
     .filter((ball) => ball.match_number === score.match_number)
     .slice(-35)
@@ -432,9 +438,10 @@ function LiveFeed({
         <button
           id="feed-live"
           role="tab"
-          aria-selected={tab === "live"}
+          aria-selected={visibleTab === "live"}
           aria-controls="feed-panel"
-          className={tab === "live" ? "active" : ""}
+          className={visibleTab === "live" ? "active" : ""}
+          disabled={!connected}
           onClick={() => setTab("live")}
         >
           <Radio size={17} /> Live commentary
@@ -442,23 +449,23 @@ function LiveFeed({
         <button
           id="feed-score"
           role="tab"
-          aria-selected={tab === "scorecard"}
+          aria-selected={visibleTab === "scorecard"}
           aria-controls="feed-panel"
-          className={tab === "scorecard" ? "active" : ""}
+          className={visibleTab === "scorecard" ? "active" : ""}
           onClick={() => setTab("scorecard")}
         >
           <Activity size={17} /> Scorecard
         </button>
         <span className="feed-live-indicator">
-          <span className="tiny-dot" /> Live
+          {connected ? <><span className="tiny-dot" /> Live</> : "Saved"}
         </span>
       </div>
       <div
         role="tabpanel"
         id="feed-panel"
-        aria-labelledby={tab === "live" ? "feed-live" : "feed-score"}
+        aria-labelledby={visibleTab === "live" ? "feed-live" : "feed-score"}
       >
-        {tab === "scorecard" ? (
+        {visibleTab === "scorecard" ? (
           <Scorecard score={score} />
         ) : (
           <>
@@ -1342,6 +1349,8 @@ function AIControlsPanel({ session }: { session: Session }) {
 
 function App() {
   const live = useLiveMatch();
+  const { canInstall, install } = useInstall();
+  const connected = live.connection === "live";
   const [session, setSession] = useState<Session | null>(readSession);
   const [authMode, setAuthMode] = useState<"login" | "signup" | null>(null);
   const [predictions, setPredictions] = useState<Prediction[]>([]);
@@ -1381,6 +1390,7 @@ function App() {
       setPredictions([]);
       return;
     }
+    if (!connected) return;
     void matchRequest<{ predictions: Prediction[] }>("/predictions", {
       token: session.token,
     })
@@ -1427,12 +1437,12 @@ function App() {
     reconnecting: "Reconnecting",
     offline: "Offline",
   }[live.connection];
-  const nav = [
+  const nav = connected ? [
     { name: "Live Match", href: "#top" },
     { name: "Predictions", href: "#predict" },
     { name: "Leaderboard", href: "#leaderboard" },
     { name: "Fan Chat", href: "#chat" },
-  ];
+  ] : [{ name: "Match", href: "#top" }, { name: "Scorecard", href: "#feed" }];
   return (
     <div id="top" className="app-shell">
       <header className="header">
@@ -1481,6 +1491,7 @@ function App() {
             ) : (
               <button
                 className="header-signin"
+                disabled={!connected}
                 onClick={() => setAuthMode("login")}
               >
                 <UserRound size={16} /> Sign in
@@ -1512,15 +1523,21 @@ function App() {
             </h1>
             <p>Follow the action, make your calls, and join the fans.</p>
           </div>
-          <span className="demo-label">
-            <Flame size={17} /> Always-live demo
-          </span>
+          <div className="heading-actions">
+            {canInstall && <button className="install-button" onClick={install}><Download size={16} /> Install app</button>}
+            <span className="demo-label"><Flame size={17} /> Always-live demo</span>
+          </div>
         </div>
-        {live.error && <Notice error>{live.error}</Notice>}
+        {!connected && live.match && <div className="offline-banner" role="status">
+          <WifiOff size={21} />
+          <div><strong>{live.connection === "offline" ? "Offline scorecard" : "Connecting · saved scorecard"}</strong>
+            <p>{live.savedAt && <>Last saved {new Date(live.savedAt).toLocaleString()}. </>}Live updates and interactive features resume when you reconnect.</p></div>
+        </div>}
+        {live.error && !live.match && <Notice error>{live.error}</Notice>}
         {live.match ? (
           <>
-            <Scoreboard match={live.match} latest={latest} />
-            <div className="dashboard-grid">
+            <Scoreboard match={live.match} latest={latest} connected={connected} />
+            <div className={`dashboard-grid ${connected ? "" : "offline-grid"}`}>
               <div className="main-column">
                 <div className="match-insights card">
                   <div>
@@ -1559,7 +1576,7 @@ function App() {
                         </div>
                       ))}
                     <div className="insight-subtext">
-                      All stats update every ball.
+                      {connected ? "All stats update every ball." : "Stats from the saved scorecard."}
                     </div>
                   </div>
                 </div>
@@ -1568,10 +1585,11 @@ function App() {
                   score={live.match.scoreboard}
                   summary={live.summary}
                   aiStatus={live.match.ai_status}
+                  connected={connected}
                 />
-                <Leaderboard leaders={live.leaders} session={session} />
+                {connected && <Leaderboard leaders={live.leaders} session={session} />}
               </div>
-              <aside className="side-column">
+              {connected && <aside className="side-column">
                 <PredictionCard
                   key={`${live.match.next_prediction.innings}-${live.match.next_prediction.over}`}
                   target={live.match.next_prediction}
@@ -1593,14 +1611,12 @@ function App() {
                     <AIControlsPanel session={session} />
                   </>
                 )}
-              </aside>
+              </aside>}
             </div>
           </>
         ) : (
           <div className="loading-card" role="status">
-            <span className="spinner" />
-            <h2>Connecting to the match…</h2>
-            <p>The live scoreboard will appear here shortly.</p>
+            {live.connection === "offline" ? <><WifiOff size={28} /><h2>No saved scorecard yet</h2><p>Connect to the match once to make the scorecard available offline.</p></> : <><span className="spinner" /><h2>Connecting to the match…</h2><p>The live scoreboard will appear here shortly.</p></>}
           </div>
         )}
         <footer>
@@ -1609,7 +1625,7 @@ function App() {
           <a href="#top">Back to top ↑</a>
         </footer>
       </main>
-      {authMode && (
+      {authMode && connected && (
         <AuthDialog
           mode={authMode}
           setMode={setAuthMode}

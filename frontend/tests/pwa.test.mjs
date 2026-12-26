@@ -1,0 +1,64 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import vm from "node:vm";
+import { readOfflineScore, saveOfflineScore } from "../src/offlineScore.ts";
+import { serviceWorker } from "../serviceWorker.ts";
+
+function storage() {
+  const values = new Map();
+  return { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
+}
+
+test("offline scorecard retains the checkpoint, full scoreboard and bounded recent balls", () => {
+  const target = storage();
+  const snapshot = {
+    match: { id: "demo", last_seq: 100, next_prediction: { innings: 1, over: 5 },
+      scoreboard: { run_rate: 7, batters: [], bowlers: [], this_over: [], runs: 41, wickets: 2, overs: "5.5" } },
+    savedAt: "2026-12-26T05:00:00Z",
+    balls: Array.from({ length: 100 }, (_, i) => ({ seq: i + 1 })),
+  };
+  saveOfflineScore(snapshot, target);
+  assert.deepEqual(readOfflineScore(target), { ...snapshot, balls: snapshot.balls.slice(-40) });
+  saveOfflineScore({ ...snapshot, savedAt: "2026-12-26T04:00:00Z" }, target);
+  assert.equal(readOfflineScore(target).savedAt, snapshot.savedAt);
+  assert.equal(readOfflineScore({ getItem: () => "bad JSON" }), null);
+  assert.equal(readOfflineScore({ getItem: () => { throw Error("storage denied"); } }), null);
+});
+
+test("service worker precaches the shell, serves it offline, and bypasses private and API requests", async () => {
+  const handlers = {};
+  const entries = new Map();
+  const deleted = [];
+  const shell = ["/index.html", "/assets/app.js", "/manifest.webmanifest"];
+  const cache = {
+    addAll: async (requests) => { for (const request of requests) entries.set(request.url, `cached:${request.url}`); },
+    match: async (path) => entries.get(path),
+  };
+  vm.runInNewContext(serviceWorker(shell, "test"), {
+    self: { location: { origin: "https://example.test" }, addEventListener: (type, handler) => { handlers[type] = handler; },
+      skipWaiting: async () => {}, clients: { claim: async () => {} } },
+    caches: { open: async () => cache, keys: async () => ["krikbuzz-shell-old", "krikbuzz-shell-test", "unrelated"],
+      delete: async (name) => { deleted.push(name); } },
+    Request: class { constructor(url) { this.url = url; } },
+    URL, Response, fetch: async () => { throw Error("offline"); },
+  });
+  for (const type of ["install", "activate"]) {
+    let finished;
+    handlers[type]({ waitUntil: (promise) => { finished = promise; } });
+    await finished;
+  }
+  assert.deepEqual([...entries.keys()], shell);
+  assert.deepEqual(deleted, ["krikbuzz-shell-old"]);
+  function dispatch(path, { method = "GET", mode = "cors", auth = false } = {}) {
+    let result;
+    handlers.fetch({ request: { url: `https://example.test${path}`, method, mode, headers: { has: () => auth } },
+      respondWith: (promise) => { result = promise; } });
+    return result;
+  }
+  assert.equal(await dispatch("/", { mode: "navigate" }), "cached:/index.html");
+  assert.equal(await dispatch("/assets/app.js"), "cached:/assets/app.js");
+  assert.equal(dispatch("/api/matches/demo"), undefined);
+  assert.equal(dispatch("/ws"), undefined);
+  assert.equal(dispatch("/assets/app.js", { auth: true }), undefined);
+  assert.equal(dispatch("/api/matches/demo/chat", { method: "POST" }), undefined);
+});

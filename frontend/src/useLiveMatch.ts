@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { matchRequest, socketUrl } from "./api";
+import { readOfflineScore, saveOfflineScore } from "./offlineScore";
 import type {
   Ball,
   ChatMessage,
@@ -9,7 +10,7 @@ import type {
   Summary,
 } from "./types";
 
-type Connection = "connecting" | "live" | "reconnecting" | "offline";
+export type Connection = "connecting" | "live" | "reconnecting" | "offline";
 
 function mergeMessages(current: ChatMessage[], incoming: ChatMessage[]) {
   return [
@@ -22,21 +23,29 @@ function mergeMessages(current: ChatMessage[], incoming: ChatMessage[]) {
 }
 
 export function useLiveMatch() {
-  const [match, setMatch] = useState<Match | null>(null);
-  const [balls, setBalls] = useState<Ball[]>([]);
+  const [cached] = useState(readOfflineScore);
+  const [match, setMatch] = useState<Match | null>(cached?.match ?? null);
+  const [balls, setBalls] = useState<Ball[]>(cached?.balls ?? []);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [leaders, setLeaders] = useState<Leader[]>([]);
-  const [summary, setSummary] = useState<Summary | null>(null);
-  const [connection, setConnection] = useState<Connection>("connecting");
+  const [summary, setSummary] = useState<Summary | null>(cached?.match.summary ?? null);
+  const [connection, setConnection] = useState<Connection>(navigator.onLine ? "connecting" : "offline");
+  const [savedAt, setSavedAt] = useState<string | null>(cached?.savedAt ?? null);
   const [error, setError] = useState("");
-  const cursor = useRef(0);
+  const cursor = useRef(cached?.match.last_seq ?? 0);
   const leaderVersion = useRef(0);
+
+  useEffect(() => {
+    if (match && savedAt) saveOfflineScore({ match: { ...match, summary }, balls, savedAt });
+  }, [match, balls, summary, savedAt]);
 
   useEffect(() => {
     let stopped = false;
     let socket: WebSocket | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let delay = 500;
+    let initialized = false;
+    let initializing = false;
 
     function sendActivity() {
       if (socket?.readyState === WebSocket.OPEN) {
@@ -50,7 +59,7 @@ export function useLiveMatch() {
     }
 
     function refreshAIStatus() {
-      if (document.visibilityState !== "visible") return;
+      if (!navigator.onLine || socket?.readyState !== WebSocket.OPEN || document.visibilityState !== "visible") return;
       void matchRequest<Match>()
         .then((data) => {
           if (!stopped)
@@ -105,6 +114,7 @@ export function useLiveMatch() {
           return;
         }
         cursor.current = event.seq;
+        setSavedAt(new Date().toISOString());
         setBalls((current) => [...current, event].slice(-120));
         setMatch((current) =>
           current
@@ -143,10 +153,11 @@ export function useLiveMatch() {
     }
 
     function connect() {
-      if (stopped) return;
-      socket = new WebSocket(socketUrl(cursor.current));
-      socket.onopen = () => {
-        if (stopped) return;
+      if (stopped || !navigator.onLine || socket) return;
+      const active = new WebSocket(socketUrl(cursor.current));
+      socket = active;
+      active.onopen = () => {
+        if (stopped || socket !== active) return;
         delay = 500;
         setConnection("live");
         setError("");
@@ -154,8 +165,8 @@ export function useLiveMatch() {
         refreshAIStatus();
         refreshAuxiliary();
       };
-      socket.onmessage = (message) => {
-        if (!stopped) {
+      active.onmessage = (message) => {
+        if (!stopped && socket === active) {
           try {
             handleEvent(JSON.parse(message.data) as LiveEvent);
           } catch {
@@ -163,20 +174,24 @@ export function useLiveMatch() {
           }
         }
       };
-      socket.onclose = () => {
-        if (stopped) return;
+      active.onclose = () => {
+        if (stopped || socket !== active) return;
+        socket = null;
         setConnection(navigator.onLine ? "reconnecting" : "offline");
-        timer = setTimeout(connect, delay);
+        if (navigator.onLine) timer = setTimeout(connect, delay);
         delay = Math.min(delay * 2, 8000);
       };
-      socket.onerror = () => socket?.close();
+      active.onerror = () => active.close();
     }
 
     async function initialize() {
+      if (stopped || initializing || !navigator.onLine) return;
+      initializing = true;
       try {
         const snapshot = await matchRequest<Match>();
+        const resume = cached && cursor.current <= snapshot.last_seq;
         const history = await matchRequest<{ balls: Ball[] }>(
-          `/balls?since=${Math.max(0, snapshot.last_seq - 100)}`,
+          `/balls?since=${resume ? cursor.current : Math.max(0, snapshot.last_seq - 100)}`,
         );
         if (stopped) return;
         const latest = history.balls.at(-1);
@@ -191,15 +206,19 @@ export function useLiveMatch() {
               }
             : snapshot,
         );
-        setBalls(history.balls.slice(-120));
+        setBalls((current) => [...(resume ? current : []), ...history.balls].slice(-120));
         setSummary(snapshot.summary);
+        setSavedAt(new Date().toISOString());
+        initialized = true;
         setError("");
         connect();
       } catch {
         if (stopped) return;
         setError("Unable to reach the match server. Retrying automatically…");
         setConnection(navigator.onLine ? "reconnecting" : "offline");
-        timer = setTimeout(initialize, 2000);
+        if (navigator.onLine) timer = setTimeout(initialize, 2000);
+      } finally {
+        initializing = false;
       }
     }
 
@@ -210,16 +229,27 @@ export function useLiveMatch() {
     }, 15000);
     document.addEventListener("visibilitychange", sendActivity);
     const offline = () => {
+      clearTimeout(timer);
       setConnection("offline");
-      socket?.close();
+      const active = socket;
+      socket = null;
+      active?.close();
+    };
+    const online = () => {
+      clearTimeout(timer);
+      setConnection("reconnecting");
+      if (initialized) connect();
+      else void initialize();
     };
     window.addEventListener("offline", offline);
+    window.addEventListener("online", online);
     return () => {
       stopped = true;
       clearTimeout(timer);
       clearInterval(heartbeat);
       socket?.close();
       window.removeEventListener("offline", offline);
+      window.removeEventListener("online", online);
       document.removeEventListener("visibilitychange", sendActivity);
     };
   }, []);
@@ -231,6 +261,7 @@ export function useLiveMatch() {
     leaders,
     summary,
     connection,
+    savedAt,
     error,
     addMessage: (message: ChatMessage) =>
       setMessages((current) => mergeMessages(current, [message])),
