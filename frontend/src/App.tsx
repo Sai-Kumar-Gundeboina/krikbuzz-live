@@ -14,6 +14,10 @@ import {
   LogOut,
   Menu,
   MessageCircle,
+  Mic,
+  Square,
+  Volume2,
+  VolumeX,
   Radio,
   Send,
   ShieldCheck,
@@ -47,6 +51,7 @@ import type {
   Summary,
 } from "./types";
 import { useLiveMatch } from "./useLiveMatch";
+import { useVoiceInput, useVoiceOutput } from "./useVoice";
 
 const teamNames = { IND: "India", AUS: "Australia" };
 const buckets: Bucket[] = ["0-5", "6-10", "11+"];
@@ -687,8 +692,15 @@ function AskMatch({
   const [asked, setAsked] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const voice = useVoiceInput();
+  const speech = useVoiceOutput();
+  const inFlight = useRef(false);
+  const listening = voice.state !== "idle";
   async function ask(value: string) {
-    if (!value.trim() || loading) return;
+    if (!value.trim() || inFlight.current) return;
+    inFlight.current = true;
+    voice.cancel();
+    speech.stop();
     setLoading(true);
     setError("");
     setAsked(value);
@@ -704,8 +716,19 @@ function AskMatch({
     } catch (e) {
       setError(messageOf(e));
     } finally {
+      inFlight.current = false;
       setLoading(false);
     }
+  }
+
+  function toggleMicrophone() {
+    if (listening) {
+      voice.stop();
+      return;
+    }
+    speech.stop();
+    setError("");
+    voice.start((spokenQuestion) => void ask(spokenQuestion));
   }
   return (
     <section className="card ask-card" id="ask">
@@ -731,7 +754,7 @@ function AskMatch({
             <button
               key={text}
               onClick={() => void ask(text)}
-              disabled={loading}
+              disabled={loading || listening}
             >
               {text}
               <ArrowUpRight size={13} />
@@ -750,6 +773,26 @@ function AskMatch({
                     <Sparkles size={15} />
                     {answer.answer}
                   </p>
+                  {speech.supported && (
+                    <button
+                      type="button"
+                      className={`voice-listen-button ${speech.speaking ? "speaking" : ""}`}
+                      aria-pressed={speech.speaking}
+                      onClick={() =>
+                        speech.speaking
+                          ? speech.stop()
+                          : speech.play(answer.answer)
+                      }
+                    >
+                      {speech.speaking ? (
+                        <VolumeX size={15} />
+                      ) : (
+                        <Volume2 size={15} />
+                      )}
+                      {speech.speaking ? "Stop reading" : "Listen to answer"}
+                    </button>
+                  )}
+                  {speech.error && <Notice error>{speech.error}</Notice>}
                   {!!answer.rows?.length && answer.columns && (
                     <div className="query-table-wrap">
                       <table className="score-table query-table">
@@ -791,28 +834,74 @@ function AskMatch({
           </div>
         )}
         {error && <Notice error>{error}</Notice>}
+        {voice.error && <Notice error>{voice.error}</Notice>}
         <form
           className="input-row"
           onSubmit={(e) => {
             e.preventDefault();
-            void ask(question);
+            if (!listening) void ask(question);
           }}
         >
           <input
             aria-label="Ask a match question"
             placeholder="Ask anything about this match…"
-            value={question}
+            value={listening ? voice.transcript : question}
             maxLength={500}
+            readOnly={listening}
             onChange={(e) => setQuestion(e.target.value)}
           />
           <button
+            type="button"
+            className={`icon-button mic-button ${listening ? "listening" : ""}`}
+            aria-label={listening ? "Stop listening" : "Ask by voice"}
+            aria-pressed={listening}
+            title={
+              voice.supported
+                ? listening
+                  ? "Finish voice question"
+                  : "Ask by voice"
+                : "Voice recognition is not supported in this browser"
+            }
+            disabled={
+              !voice.supported || loading || voice.state === "finishing"
+            }
+            onClick={toggleMicrophone}
+          >
+            {listening ? (
+              <Square size={16} fill="currentColor" />
+            ) : (
+              <Mic size={19} />
+            )}
+          </button>
+          <button
             className="icon-button send-button"
             aria-label="Send question"
-            disabled={loading || !question.trim()}
+            disabled={loading || listening || !question.trim()}
           >
             <ArrowUpRight size={19} />
           </button>
         </form>
+        {listening ? (
+          <div className="voice-status" role="status">
+            <span className="voice-pulse" />
+            {voice.state === "starting"
+              ? "Waiting for microphone permission…"
+              : voice.state === "finishing"
+                ? "Finishing voice question…"
+                : "Listening… ask your cricket question."}
+            <button type="button" onClick={voice.cancel}>
+              Cancel
+            </button>
+          </div>
+        ) : voice.supported ? (
+          <p className="voice-hint">
+            <Mic size={12} /> Tap the microphone to ask in English.
+          </p>
+        ) : (
+          <p className="voice-hint">
+            Voice input unavailable in this browser. Type your question.
+          </p>
+        )}
         <div className="grounded">
           <ShieldCheck size={13} /> Grounded in recorded match data
         </div>
