@@ -10,7 +10,7 @@ flowchart LR
   FastAPI --> DB[(Persistent SQLite volume)]
 ```
 
-The instance runs Amazon Linux 2023 in the AWS Hyderabad region. The `krikbuzz-live` Docker container publishes port 8000 only on loopback. The frontend production files are mounted read-only into `/app/frontend/dist`; FastAPI serves those assets alongside REST and WebSocket endpoints. A named Docker volume, `krikbuzz-data`, persists SQLite and the generated JWT secret.
+The instance runs Amazon Linux 2023 in the AWS Mumbai region (`ap-south-1`). The `krikbuzz-live` Docker container publishes port 8000 only on loopback. The frontend production files are mounted read-only into `/app/frontend/dist`; FastAPI serves those assets alongside REST and WebSocket endpoints. A named Docker volume, `krikbuzz-data`, persists SQLite and the generated JWT secret.
 
 The remotely managed `krikbuzz-live` Cloudflare Tunnel maps the public hostname to `http://127.0.0.1:8000`. The proxied CNAME points to the tunnel, and `cloudflared` runs as a systemd service. This supports HTTPS and WSS without a public inbound application port. The zone has a configuration rule allowing API and WebSocket clients by disabling Browser Integrity Check for `/api/*` and `/ws` on this hostname. Other Cloudflare routes retain their configured settings.
 
@@ -35,7 +35,7 @@ sudo docker build -t krikbuzz-backend backend
 Recreate the Docker container with the same environment file and named volume. Preserve the volume when replacing a container so existing matches and users survive. The following command is the production container configuration:
 
 ```bash
-sudo docker run -d --name krikbuzz-live --restart unless-stopped \
+sudo docker run -d --name krikbuzz-live --restart always --memory 384m --memory-swap 384m \
   --env-file .env -e DATABASE_PATH=/app/data/krikbuzz.sqlite3 \
   -p 127.0.0.1:8000:8000 \
   -v krikbuzz-data:/app/data \
@@ -48,6 +48,27 @@ Stop and rename or remove the previous service container before running the repl
 curl http://127.0.0.1:8000/api/health
 sudo systemctl is-active cloudflared
 ```
+
+## Replay and automatic recovery
+
+The browser fetches history in 250-delivery pages with `GET /api/matches/demo/balls?since=...&until=...&limit=250`. The API supports page sizes up to 500. Omitting `limit` returns the original full JSON history, streamed from 200-delivery database pages. WebSocket replay uses the same bounded reads and sends a `replay_complete` event before queued live deliveries.
+
+On the 1 GiB EC2 host, apply the recovery configuration after creating the container:
+
+```bash
+bash deploy/cloudflare/install-recovery.sh
+```
+
+This caps backend memory at 384 MiB, enables Docker and cloudflared at boot, and restarts the container automatically after a process exit or three failed health probes. The persistent Linux OOM recovery setting reboots the VM after a global memory panic as a last resort. The Docker volume provides durable database storage across restarts.
+
+```bash
+sudo docker stats --no-stream krikbuzz-live
+sudo systemctl list-timers krikbuzz-backend-health.timer
+sudo journalctl -u krikbuzz-backend-health.service -n 20 --no-pager
+sudo journalctl -k -b -1 | grep -Ei 'oom|out of memory|killed process'
+```
+
+An EC2 reboot keeps its assigned public IPv4 address. A stop/start may assign another address, but the named Cloudflare Tunnel connects from `cloudflared` to Cloudflare and uses its persistent tunnel ID, so the public application hostname continues to work after reconnection.
 
 To run the public 50-client fan-out and reconnect verification from the project workspace:
 
