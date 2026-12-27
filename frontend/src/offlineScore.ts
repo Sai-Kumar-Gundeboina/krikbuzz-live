@@ -2,7 +2,7 @@ import type { Ball, Match } from "./types";
 
 const key = "krikbuzz-offline-score-v1";
 
-export type OfflineScore = { match: Match; balls: Ball[]; savedAt: string };
+export type OfflineScore = { match: Match; balls: Ball[]; savedAt: string; replaySeq?: number };
 
 export function readOfflineScore(storage?: Pick<Storage, "getItem">): OfflineScore | null {
   try {
@@ -10,6 +10,7 @@ export function readOfflineScore(storage?: Pick<Storage, "getItem">): OfflineSco
     const score = data?.match?.scoreboard;
     if (!data || data.match?.id !== "demo" ||
         !Number.isSafeInteger(data.match.last_seq) || data.match.last_seq < 0 ||
+        (data.replaySeq !== undefined && (!Number.isSafeInteger(data.replaySeq) || data.replaySeq < 0 || data.replaySeq > data.match.last_seq)) ||
         !score || !Number.isFinite(score.run_rate) ||
         !Array.isArray(score.batters) || !Array.isArray(score.bowlers) ||
         !Array.isArray(score.this_over) || !Array.isArray(data.balls) ||

@@ -147,6 +147,7 @@ export type ChatMessage = {
 };
 export type LiveEvent =
   | Ball
+  | { type: "replay_complete"; seq: number }
   | {
       type: "commentary";
       ball_seq: number;

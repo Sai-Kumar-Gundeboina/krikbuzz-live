@@ -83,6 +83,41 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.api(root + '/unsubscribe', subscription), (200, {'subscribed': False}))
         self.assertEqual(await self.api(root + '/status', subscription), (200, {'subscribed': False}))
 
+    async def test_bounded_history_and_websocket_replay(self):
+        root = '/api/matches/demo'
+        service = self.server.config.app.state.service
+        for _ in range(625):
+            service.db.tick('demo', '1')
+        _, snapshot = await self.api(root)
+        until = snapshot['last_seq']
+        self.assertEqual(until, 625)
+
+        code, first = await self.api(root + f'/balls?since=0&until={until}&limit=250')
+        self.assertEqual(code, 200)
+        self.assertEqual([b['seq'] for b in first['balls']], list(range(1, 251)))
+        service.tick('1')
+        code, second = await self.api(root + f'/balls?since=250&until={until}&limit=250')
+        self.assertEqual(code, 200)
+        self.assertEqual([b['seq'] for b in second['balls']], list(range(251, 501)))
+        _, third = await self.api(root + f'/balls?since=500&until={until}&limit=250')
+        self.assertEqual([b['seq'] for b in third['balls']], list(range(501, 626)))
+        self.assertEqual((await self.api(root + '/balls?limit=501'))[0], 422)
+        self.assertEqual(await self.api(root + f'/balls?since={until}&until={until}&limit=10'), (200, {'balls': []}))
+        # Unpaginated legacy callers still receive the entire ordered history.
+        _, history = await self.api(root + '/balls?since=0')
+        self.assertEqual([b['seq'] for b in history['balls']], list(range(1, 627)))
+
+        # The server replays multiple bounded pages before a new live ball.
+        replay = await self.socket(0)
+        self.assertEqual((await self.receive(replay))['seq'], 1)
+        live = service.tick('1')
+        self.assertEqual(live['seq'], 627)
+        for expected in range(2, 627):
+            self.assertEqual((await self.receive(replay))['seq'], expected)
+        marker = await self.receive(replay, 'replay_complete')
+        self.assertEqual(marker['seq'], 626)
+        self.assertEqual((await self.receive(replay))['seq'], 627)
+
     async def test_contract_and_fifty_clients(self):
         root = '/api/matches/demo'
         self.assertEqual(await self.api('/api/health'), (200, {'status': 'ok'}))

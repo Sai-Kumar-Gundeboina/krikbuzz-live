@@ -14,7 +14,7 @@ export class ApiError extends Error {
 
 export async function request<T>(
   path: string,
-  options: { method?: string; body?: unknown; token?: string } = {},
+  options: { method?: string; body?: unknown; token?: string; signal?: AbortSignal } = {},
 ): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
     method: options.method || "GET",
@@ -23,6 +23,7 @@ export async function request<T>(
       ...(options.token ? { Authorization: `Bearer ${options.token}` } : {}),
     },
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
+    signal: options.signal,
   });
   if (!response.ok) {
     let message = "Something went wrong. Please try again.";

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { matchRequest, socketUrl } from "./api";
 import { readOfflineScore, saveOfflineScore } from "./offlineScore";
+import { replayPages } from "./replay";
 import type {
   Ball,
   ChatMessage,
@@ -31,21 +32,26 @@ export function useLiveMatch() {
   const [summary, setSummary] = useState<Summary | null>(cached?.match.summary ?? null);
   const [connection, setConnection] = useState<Connection>(navigator.onLine ? "connecting" : "offline");
   const [savedAt, setSavedAt] = useState<string | null>(cached?.savedAt ?? null);
+  const [replaySeq, setReplaySeq] = useState(cached?.replaySeq ?? cached?.match.last_seq ?? 0);
+  const [replayRemaining, setReplayRemaining] = useState(0);
   const [error, setError] = useState("");
-  const cursor = useRef(cached?.match.last_seq ?? 0);
+  const cursor = useRef(replaySeq);
+  const lastKnownSeq = useRef(cached?.match.last_seq ?? 0);
+  const hasCheckpoint = useRef(Boolean(cached));
   const leaderVersion = useRef(0);
 
   useEffect(() => {
-    if (match && savedAt) saveOfflineScore({ match: { ...match, summary }, balls, savedAt });
-  }, [match, balls, summary, savedAt]);
+    if (match && savedAt) saveOfflineScore({ match: { ...match, summary }, balls, savedAt,
+      replaySeq: replaySeq < match.last_seq ? replaySeq : undefined });
+  }, [match, balls, summary, savedAt, replaySeq]);
 
   useEffect(() => {
     let stopped = false;
     let socket: WebSocket | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let delay = 500;
-    let initialized = false;
     let initializing = false;
+    let controller: AbortController | null = null;
 
     function sendActivity() {
       if (socket?.readyState === WebSocket.OPEN) {
@@ -114,6 +120,8 @@ export function useLiveMatch() {
           return;
         }
         cursor.current = event.seq;
+        setReplaySeq(event.seq);
+        lastKnownSeq.current = event.seq;
         setSavedAt(new Date().toISOString());
         setBalls((current) => [...current, event].slice(-120));
         setMatch((current) =>
@@ -126,6 +134,17 @@ export function useLiveMatch() {
               }
             : current,
         );
+      } else if (event.type === "replay_complete") {
+        if (event.seq !== cursor.current) {
+          socket?.close();
+          return;
+        }
+        delay = 500;
+        setReplayRemaining(0);
+        setConnection("live");
+        setError("");
+        refreshAIStatus();
+        refreshAuxiliary();
       } else if (event.type === "commentary") {
         setBalls((current) =>
           current.map((ball) =>
@@ -158,12 +177,7 @@ export function useLiveMatch() {
       socket = active;
       active.onopen = () => {
         if (stopped || socket !== active) return;
-        delay = 500;
-        setConnection("live");
-        setError("");
         sendActivity();
-        refreshAIStatus();
-        refreshAuxiliary();
       };
       active.onmessage = (message) => {
         if (!stopped && socket === active) {
@@ -178,47 +192,61 @@ export function useLiveMatch() {
         if (stopped || socket !== active) return;
         socket = null;
         setConnection(navigator.onLine ? "reconnecting" : "offline");
-        if (navigator.onLine) timer = setTimeout(connect, delay);
+        if (navigator.onLine) timer = setTimeout(initialize, delay);
         delay = Math.min(delay * 2, 8000);
       };
       active.onerror = () => active.close();
     }
 
     async function initialize() {
-      if (stopped || initializing || !navigator.onLine) return;
+      if (stopped || initializing || socket || !navigator.onLine) return;
       initializing = true;
+      const active = new AbortController();
+      controller = active;
       try {
-        const snapshot = await matchRequest<Match>();
-        const resume = cached && cursor.current <= snapshot.last_seq;
-        const history = await matchRequest<{ balls: Ball[] }>(
-          `/balls?since=${resume ? cursor.current : Math.max(0, snapshot.last_seq - 100)}`,
-        );
+        const snapshot = await matchRequest<Match>("", { signal: active.signal });
+        active.signal.throwIfAborted();
         if (stopped) return;
-        const latest = history.balls.at(-1);
-        cursor.current = latest?.seq ?? snapshot.last_seq;
-        setMatch(
-          latest
-            ? {
-                ...snapshot,
-                last_seq: latest.seq,
-                scoreboard: latest.scoreboard,
-                next_prediction: latest.next_prediction,
-              }
-            : snapshot,
-        );
-        setBalls((current) => [...(resume ? current : []), ...history.balls].slice(-120));
+
+        const resume = hasCheckpoint.current && cursor.current <= snapshot.last_seq && lastKnownSeq.current <= snapshot.last_seq;
+        const start = resume ? cursor.current : Math.max(0, snapshot.last_seq - 100);
+        cursor.current = start;
+        hasCheckpoint.current = true;
+        lastKnownSeq.current = snapshot.last_seq;
+        setReplaySeq(start);
+        setReplayRemaining(snapshot.last_seq - start);
+        // Render the current authoritative score immediately. The independent
+        // persisted replay sequence advances only after each ordered page.
+        setMatch(snapshot);
+        setBalls((current) => resume ? current.filter((ball) => ball.seq <= start) : []);
         setSummary(snapshot.summary);
         setSavedAt(new Date().toISOString());
-        initialized = true;
         setError("");
+
+        await replayPages(start, snapshot.last_seq, async (since, until, limit) => {
+          const history = await matchRequest<{ balls: Ball[] }>(
+            `/balls?since=${since}&until=${until}&limit=${limit}`, { signal: active.signal },
+          );
+          return history.balls;
+        }, (page, last) => {
+          cursor.current = last;
+          setReplaySeq(last);
+          setReplayRemaining(snapshot.last_seq - last);
+          setBalls((current) => [...current, ...page].slice(-120));
+        }, active.signal);
+
+        active.signal.throwIfAborted();
+        if (stopped) return;
         connect();
       } catch {
         if (stopped) return;
         setError("Unable to reach the match server. Retrying automatically…");
         setConnection(navigator.onLine ? "reconnecting" : "offline");
-        if (navigator.onLine) timer = setTimeout(initialize, 2000);
+        if (navigator.onLine) timer = setTimeout(initialize, delay);
+        delay = Math.min(delay * 2, 8000);
       } finally {
         initializing = false;
+        controller = null;
       }
     }
 
@@ -230,6 +258,7 @@ export function useLiveMatch() {
     document.addEventListener("visibilitychange", sendActivity);
     const offline = () => {
       clearTimeout(timer);
+      controller?.abort();
       setConnection("offline");
       const active = socket;
       socket = null;
@@ -238,13 +267,13 @@ export function useLiveMatch() {
     const online = () => {
       clearTimeout(timer);
       setConnection("reconnecting");
-      if (initialized) connect();
-      else void initialize();
+      void initialize();
     };
     window.addEventListener("offline", offline);
     window.addEventListener("online", online);
     return () => {
       stopped = true;
+      controller?.abort();
       clearTimeout(timer);
       clearInterval(heartbeat);
       socket?.close();
@@ -261,6 +290,7 @@ export function useLiveMatch() {
     leaders,
     summary,
     connection,
+    replayRemaining,
     savedAt,
     error,
     addMessage: (message: ChatMessage) =>

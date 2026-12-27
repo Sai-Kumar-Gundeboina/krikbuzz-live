@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import vm from "node:vm";
 import { readOfflineScore, saveOfflineScore } from "../src/offlineScore.ts";
 import { serviceWorker } from "../serviceWorker.ts";
+import { replayPages, BALL_PAGE_SIZE } from "../src/replay.ts";
 
 function storage() {
   const values = new Map();
@@ -23,6 +24,49 @@ test("offline scorecard retains the checkpoint, full scoreboard and bounded rece
   assert.equal(readOfflineScore(target).savedAt, snapshot.savedAt);
   assert.equal(readOfflineScore({ getItem: () => "bad JSON" }), null);
   assert.equal(readOfflineScore({ getItem: () => { throw Error("storage denied"); } }), null);
+  // A current score and an incomplete replay checkpoint can safely coexist.
+  saveOfflineScore({ ...snapshot, replaySeq: 25, balls: snapshot.balls.slice(0, 25) }, target);
+  assert.equal(readOfflineScore(target).match.last_seq, 100);
+  assert.equal(readOfflineScore(target).replaySeq, 25);
+});
+
+test("35,000 missed deliveries are replayed sequentially in bounded pages", async () => {
+  const end = 50000;
+  let cursor = 15000;
+  let pages = 0;
+  await replayPages(cursor, end, async (since, until, limit) => {
+    assert.equal(since, cursor);
+    assert.equal(until, end);
+    assert.equal(limit, BALL_PAGE_SIZE);
+    return Array.from({ length: Math.min(limit, end - since) }, (_, i) => ({ seq: since + i + 1 }));
+  }, (balls, last) => {
+    assert.equal(balls[0].seq, cursor + 1);
+    assert.equal(balls.at(-1).seq, last);
+    assert.ok(balls.length <= BALL_PAGE_SIZE);
+    cursor = last;
+    pages++;
+  });
+  assert.equal(cursor, end);
+  assert.equal(pages, 140);
+});
+
+test("failed or cancelled pages leave the last accepted checkpoint intact", async () => {
+  let cursor = 0;
+  const accept = (_, last) => { cursor = last; };
+  await assert.rejects(replayPages(0, 300, async (since) => {
+    if (since === 0) return Array.from({ length: 250 }, (_, i) => ({ seq: i + 1 }));
+    return [{ seq: since + 2 }];
+  }, accept), /out of order/);
+  assert.equal(cursor, 250);
+  const controller = new AbortController();
+  await assert.rejects(replayPages(cursor, 300, async () => {
+    controller.abort();
+    return [{ seq: 251 }];
+  }, accept, controller.signal), /aborted/i);
+  assert.equal(cursor, 250);
+  await replayPages(cursor, 300, async (since, end) =>
+    Array.from({ length: end - since }, (_, i) => ({ seq: since + i + 1 })), accept);
+  assert.equal(cursor, 300);
 });
 
 test("service worker precaches the shell, serves it offline, and bypasses private and API requests", async () => {

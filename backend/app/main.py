@@ -8,7 +8,7 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field, field_validator
 from .ai import Gemini
 from .auth import hash_password, issue_token, public_user, verify_password, verify_token
 from .config import ROOT, Settings
-from .database import Database, summary_facts
+from .database import Database, MAX_REPLAY_PAGE_SIZE, summary_facts
 from .match_query import answer_question
 from .push import WicketPush, valid_endpoint, valid_keys
 from .realtime import Hub
@@ -308,8 +308,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return result
 
     @app.get('/api/matches/{match_id}/balls')
-    async def balls(match_id: str, request: Request, since: int = Query(0, ge=0)):
-        return {'balls': require_match(request, match_id).balls(match_id, since)}
+    async def balls(match_id: str, request: Request, since: int = Query(0, ge=0),
+                    limit: int | None = Query(None, ge=1, le=MAX_REPLAY_PAGE_SIZE),
+                    until: int | None = Query(None, ge=0)):
+        db = require_match(request, match_id)
+        latest = db.state(match_id)['last_seq']
+        end = min(until, latest) if until is not None else latest
+        if limit is not None:
+            rows = db.ball_page(match_id, since, end, limit)
+            return Response('{"balls":[' + ','.join(row['event'] for row in rows) + ']}', media_type='application/json')
+
+        # The original contract returns every missed ball. Stream its JSON array
+        # from bounded pages so even a full history never fills the server's RAM.
+        async def stream_history():
+            cursor = since
+            separator = ''
+            yield '{"balls":['
+            while cursor < end:
+                page = db.ball_page(match_id, cursor, end)
+                if not page:
+                    break
+                yield separator + ','.join(row['event'] for row in page)
+                cursor = page[-1]['seq']
+                separator = ','
+                await asyncio.sleep(0)
+            yield ']}'
+
+        return StreamingResponse(stream_history(), media_type='application/json')
 
     @app.get('/api/matches/{match_id}/push/key')
     async def push_key(match_id: str, request: Request):

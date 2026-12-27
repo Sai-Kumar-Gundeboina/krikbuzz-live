@@ -196,7 +196,7 @@ function BallChip({
   );
 }
 
-function Scoreboard({ match, latest, connected }: { match: Match; latest?: Ball; connected: boolean }) {
+function Scoreboard({ match, connected }: { match: Match; connected: boolean }) {
   const score = match.scoreboard;
   const batting = score.batting,
     bowling = score.bowling;
@@ -301,9 +301,9 @@ function Scoreboard({ match, latest, connected }: { match: Match; latest?: Ball;
           )}
         </div>
         <div className="ball-update">
-          {latest ? (
+          {match.last_seq > 0 ? (
             <>
-              <span className="tiny-dot" /> Ball #{latest.seq}
+              <span className="tiny-dot" /> Ball #{match.last_seq}
             </>
           ) : (
             "Preparing match"
@@ -1538,13 +1538,13 @@ function App() {
         {alerts.message && <div className="wicket-alert-message" role="status">{alerts.message}</div>}
         {!connected && live.match && <div className="offline-banner" role="status">
           <WifiOff size={21} />
-          <div><strong>{live.connection === "offline" ? "Offline scorecard" : "Connecting · saved scorecard"}</strong>
-            <p>{live.savedAt && <>Last saved {new Date(live.savedAt).toLocaleString()}. </>}Live updates and interactive features resume when you reconnect.</p></div>
+          <div><strong>{live.connection === "offline" ? "Offline scorecard" : live.replayRemaining > 0 ? "Catching up · latest score" : "Connecting · saved scorecard"}</strong>
+            <p>{live.savedAt && <>Last saved {new Date(live.savedAt).toLocaleString()}. </>}{live.connection !== "offline" && live.replayRemaining > 0 ? `${live.replayRemaining.toLocaleString()} missed deliveries remaining. Live updates resume when replay finishes.` : "Live updates and interactive features resume when you reconnect."}</p></div>
         </div>}
         {live.error && !live.match && <Notice error>{live.error}</Notice>}
         {live.match ? (
           <>
-            <Scoreboard match={live.match} latest={latest} connected={connected} />
+            <Scoreboard match={live.match} connected={connected} />
             <div className={`dashboard-grid ${connected ? "" : "offline-grid"}`}>
               <div className="main-column">
                 <div className="match-insights card">

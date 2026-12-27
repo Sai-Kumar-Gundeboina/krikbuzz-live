@@ -9,6 +9,10 @@ from zoneinfo import ZoneInfo
 from .cricket import bucket_for, deliver, new_innings, next_prediction, prediction_points, scoreboard, utc_now
 
 
+REPLAY_PAGE_SIZE = 200
+MAX_REPLAY_PAGE_SIZE = 500
+
+
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS users (
@@ -153,6 +157,14 @@ class Database:
     def balls(self, match_id: str, since: int = 0) -> list[dict]:
         return [json.loads(row['event']) for row in self.connection.execute(
             'SELECT event FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq', (match_id, since))]
+
+    def ball_page(self, match_id: str, since: int, until: int, limit: int = REPLAY_PAGE_SIZE) -> list[sqlite3.Row]:
+        """Read a bounded page of already-serialized delivery events."""
+        if not 1 <= limit <= MAX_REPLAY_PAGE_SIZE:
+            raise ValueError('Invalid replay page size')
+        return self.connection.execute('''SELECT seq, event FROM balls
+            WHERE match_id = ? AND seq > ? AND seq <= ? ORDER BY seq LIMIT ?''',
+            (match_id, since, until, limit)).fetchall()
 
     def latest_ball(self, match_id: str) -> dict | None:
         row = self.connection.execute('SELECT event FROM balls WHERE match_id = ? ORDER BY seq DESC LIMIT 1', (match_id,)).fetchone()

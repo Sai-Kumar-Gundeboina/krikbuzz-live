@@ -48,16 +48,28 @@ class Hub:
 
     async def stream(self, match_id: str, socket: WebSocket, db, since: int):
         await socket.accept()
-        # Register and read the replay snapshot without yielding to a concurrent publisher.
+        # Register and capture the high-water mark without yielding to a concurrent publisher.
         # New balls published during replay wait in this connection's independent queue.
         subscriber = self.subscribe(match_id)
-        replay = db.balls(match_id, since)
+        replay_until = db.state(match_id)['last_seq']
 
         async def sender():
             last = since
-            for event in replay:
-                await socket.send_json(event)
-                last = event['seq']
+            while last < replay_until:
+                page = db.ball_page(match_id, last, replay_until)
+                if not page:
+                    break
+                for row in page:
+                    if subscriber.overflow:
+                        await socket.close(code=1013, reason='Reconnect to replay missed balls')
+                        return
+                    await socket.send_text(row['event'])
+                    last = row['seq']
+                await asyncio.sleep(0)
+            if subscriber.overflow:
+                await socket.close(code=1013, reason='Reconnect to replay missed balls')
+                return
+            await socket.send_json({'type': 'replay_complete', 'seq': last})
             while True:
                 if subscriber.overflow:
                     await socket.close(code=1013, reason='Reconnect to replay missed balls')
